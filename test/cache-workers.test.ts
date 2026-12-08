@@ -382,4 +382,36 @@ describe("WorkersCache (Cloudflare Tiered Workers Cache L2)", () => {
     expect(res.headers.get("set-cookie")).toBeNull();
     expect(res.headers.get("vary")).toBeNull();
   });
+
+  test("makeHandler supports multiple cache versions and passes matched version to resolve", async () => {
+    const handler = WorkersCache.makeHandler({
+      version: ["v2", "v1"],
+      defaultPolicy: { maxAge: 31536000, immutable: true },
+      resolve: ({ version, path }) =>
+        new Response(JSON.stringify({ version, path }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+
+    const v2 = await handler(new Request("https://cache.internal/c/v2/root"));
+    expect(v2.status).toBe(200);
+    expect(await v2.json()).toEqual({ version: "v2", path: "/root" });
+    expect(v2.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+
+    const v1 = await handler(new Request("https://cache.internal/c/v1/bundle/42"));
+    expect(v1.status).toBe(200);
+    expect(await v1.json()).toEqual({ version: "v1", path: "/bundle/42" });
+
+    const v3 = await handler(new Request("https://cache.internal/c/v3/root"));
+    expect(v3.status).toBe(404);
+    expect(v3.headers.get("cache-control")).toBe("no-store");
+
+    expect(() =>
+      WorkersCache.makeHandler({
+        version: [],
+        resolve: () => new Response("never"),
+      }),
+    ).toThrow(RangeError);
+  });
 });

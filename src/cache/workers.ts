@@ -181,8 +181,8 @@ export type WorkersResolveResult =
 
 /** Options for `WorkersCache.makeHandler` (used inside `export class Cached extends WorkerEntrypoint<Env>`). */
 export interface WorkersHandlerOptions<Env = unknown> {
-  /** Cache version accepted by this entrypoint (e.g. `"v1"`). Defaults to `"v1"`. */
-  readonly version?: string;
+  /** Cache version(s) accepted by this entrypoint (e.g. `"v1"` or `["v2", "v1"]`). Defaults to `"v1"`. */
+  readonly version?: string | ReadonlyArray<string>;
   /**
    * Optional strict allowlist of logical paths (matched against `ctx.path`, e.g. `"/blocks/1"`).
    * Strings match exact path or prefix ending in `/`; `RegExp` tests the full logical path.
@@ -431,7 +431,15 @@ const noStoreText = (status: number, body: string): Response =>
 const makeHandler = <Env = unknown>(
   options: WorkersHandlerOptions<Env>,
 ): ((request: Request, env?: Env) => Promise<Response>) => {
-  const version = options.version ?? DEFAULT_CACHE_VERSION;
+  const versionsInput = options.version ?? DEFAULT_CACHE_VERSION;
+  const versions = typeof versionsInput === "string" ? [versionsInput] : [...versionsInput];
+  if (versions.length === 0) {
+    throw new RangeError("WorkersCache.makeHandler: version list must not be empty");
+  }
+  const versionPrefixes = versions.map((v) => ({
+    version: v,
+    prefix: `/c/${encodeURIComponent(v)}`,
+  }));
   const bodyHeader = (options.bodyHeader ?? DEFAULT_BODY_HEADER).toLowerCase();
   const bypassHeader = (options.bypassHeader ?? DEFAULT_BYPASS_HEADER).toLowerCase();
   const stripSet = new Set<string>([
@@ -441,7 +449,6 @@ const makeHandler = <Env = unknown>(
   for (const keep of options.preserveResponseHeaders ?? []) {
     stripSet.delete(keep.toLowerCase());
   }
-  const prefix = `/c/${encodeURIComponent(version)}`;
 
   return async (request: Request, env?: Env): Promise<Response> => {
     const bypassed = request.headers.get(bypassHeader) === "1";
@@ -452,11 +459,21 @@ const makeHandler = <Env = unknown>(
     }
 
     const url = new URL(request.url);
-    if (url.pathname !== prefix && !url.pathname.startsWith(`${prefix}/`)) {
+    let matchedVersion: string | undefined;
+    let matchedPrefix: string | undefined;
+    for (const candidate of versionPrefixes) {
+      if (url.pathname === candidate.prefix || url.pathname.startsWith(`${candidate.prefix}/`)) {
+        matchedVersion = candidate.version;
+        matchedPrefix = candidate.prefix;
+        break;
+      }
+    }
+    if (matchedVersion === undefined || matchedPrefix === undefined) {
       return noStoreText(404, "Not Found");
     }
 
-    const logicalPath = url.pathname.length === prefix.length ? "/" : url.pathname.slice(prefix.length);
+    const logicalPath =
+      url.pathname.length === matchedPrefix.length ? "/" : url.pathname.slice(matchedPrefix.length);
     if (options.allowPaths !== undefined && !isPathAllowed(logicalPath, options.allowPaths)) {
       return noStoreText(404, "Not Found");
     }
@@ -488,7 +505,7 @@ const makeHandler = <Env = unknown>(
     const ctx: WorkersHandlerContext<Env> = {
       request,
       env: env as Env,
-      version,
+      version: matchedVersion,
       path: logicalPath,
       query,
       bodyHash,
