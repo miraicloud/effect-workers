@@ -1,6 +1,6 @@
 {
   "name": "@miraicloud/effect-workers",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "An opinionated Effect v4 framework for Cloudflare Workers: Isolate/Object/Request scopes, cross-request I/O guards, HTTP, two-tier caching (SIEVE + Tiered Workers Cache), Queues, Durable Objects, RPC, and Workflows.",
   "keywords": [
     "effect",

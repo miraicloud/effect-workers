@@ -2,7 +2,9 @@
 
 All notable changes to `@miraicloud/effect-workers` are documented in this file.
 
-## Unreleased
+## 1.0.0
+
+First stable release of `@miraicloud/effect-workers` (MIT licensed, npm OIDC Trusted Publishing with provenance).
 
 - **`.` (Core runtime)**:
   - Exposed `ExecutionContextLike.cache` (`CacheContextLike`) and added first-class `CacheContext` invocation service (`CacheContext.purge`, `CacheContext.invalidate`, `CacheContext.available`) with typed `CachePurgeError` (`"Unavailable" | "InvalidOptions" | "RuntimeError"`).
