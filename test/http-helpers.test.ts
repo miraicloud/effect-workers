@@ -247,4 +247,21 @@ describe("Round 3 helpers: WorkersCache onError, CacheControl presets, DurableOb
     expect(store.statsSync().hits).toBe(1);
     expect(store.statsSync().misses).toBe(1);
   });
+
+  test("ServerTiming.parse round-trips ServerTiming.format including quoted commas and missing params", () => {
+    const formatted = ServerTiming.format([
+      { name: "r2-get", dur: 12.34, desc: "640 B, apac" },
+      { name: "cache", desc: "HIT" },
+      { name: "decode", dur: 0.5 },
+    ]);
+    expect(ServerTiming.parse(formatted)).toEqual([
+      { name: "r2-get", dur: 12.34, desc: "640 B, apac" },
+      { name: "cache", desc: "HIT" },
+      { name: "decode", dur: 0.5 },
+    ]);
+    expect(ServerTiming.parse(null)).toEqual([]);
+    expect(ServerTiming.parse(undefined)).toEqual([]);
+    expect(ServerTiming.parse("   ")).toEqual([]);
+    expect(ServerTiming.parse('edge;dur=bad;desc="ok"')).toEqual([{ name: "edge", desc: "ok" }]);
+  });
 });

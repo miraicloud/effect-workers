@@ -311,6 +311,34 @@ export class ServerTiming extends Context.Service<ServerTiming, ServerTimingServ
   static readonly format = (entries: ReadonlyArray<ServerTimingEntry>): string =>
     entries.map(formatEntry).join(", ");
 
+  /** Parse an upstream RFC 7230 `Server-Timing` header value (`name;dur=1.2;desc="x"`) into entries. */
+  static readonly parse = (value: string | null | undefined): Array<ServerTimingEntry> => {
+    if (value === null || value === undefined || value.trim().length === 0) return [];
+    const out: Array<ServerTimingEntry> = [];
+    for (const raw of value.split(/,(?=(?:[^"]*"[^"]*")*[^"]*$)/)) {
+      const part = raw.trim();
+      if (part.length === 0) continue;
+      const [rawName, ...params] = part.split(";").map((s) => s.trim());
+      if (!rawName) continue;
+      let dur: number | undefined;
+      let desc: string | undefined;
+      for (const param of params) {
+        if (param.startsWith("dur=")) {
+          const parsed = Number(param.slice(4));
+          if (!Number.isNaN(parsed)) dur = parsed;
+        } else if (param.startsWith("desc=")) {
+          desc = param.slice(5).replace(/^"|"$/g, "");
+        }
+      }
+      out.push({
+        name: rawName,
+        ...(dur !== undefined ? { dur } : {}),
+        ...(desc !== undefined ? { desc } : {}),
+      });
+    }
+    return out;
+  };
+
   /** Merge multiple `Server-Timing` header values (e.g. upstream + local), ignoring empty/nullish entries. */
   static readonly merge = (...headers: ReadonlyArray<string | null | undefined>): string | undefined => {
     const parts: string[] = [];
