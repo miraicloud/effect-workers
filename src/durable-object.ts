@@ -71,6 +71,7 @@ export interface DurableObjectStorageLike {
   getAlarm(): Promise<number | null>;
   setAlarm(scheduledTime: number | Date): Promise<void>;
   deleteAlarm(): Promise<void>;
+  deleteAll?(): Promise<void>;
 }
 
 /** Minimal server-side `WebSocket` shape used by Hibernation. */
@@ -87,6 +88,7 @@ export interface DurableObjectStateLike {
   readonly storage: DurableObjectStorageLike;
   waitUntil(promise: Promise<unknown>): void;
   blockConcurrencyWhile<T>(callback: () => Promise<T>): Promise<T>;
+  abort?(reason?: string): void;
   acceptWebSocket?(ws: WebSocketLike, tags?: Array<string>): void;
   getWebSockets?(tag?: string): Array<WebSocketLike>;
   setWebSocketAutoResponse?(pair?: unknown): void;
@@ -220,6 +222,8 @@ const reservedNames = new Set([
   "webSocketClose",
   "webSocketError",
   "runRpc",
+  "runFetch",
+  "runAlarm",
   "ctx",
   "env",
   "then",
@@ -640,8 +644,10 @@ export interface DurableObjectBaseOptions<I, O, P, A, E> extends RuntimeOptions 
   readonly fetch?: FetchHandler<NoInfer<I> | NoInfer<O> | DurableObjectServices> | undefined;
   /** WebSocket Hibernation handlers (`Hibernation.handlers(...)`). */
   readonly hibernation?: HibernationHandlers<any, any, NoInfer<I> | NoInfer<O> | DurableObjectServices> | undefined;
-  /** Named alarms (`Alarms.handlers(...)`), invocation kind `"alarm"`. */
+  /** Named alarms (`Alarms.handlers(...)`), invocation kind `"alarm"`. Mutually exclusive with `alarm`. */
   readonly alarms?: AlarmHandlers<any, NoInfer<I> | NoInfer<O> | DurableObjectServices> | undefined;
+  /** Raw single-handler `alarm()` (no SQLite alarm table), invocation kind `"alarm"`. Mutually exclusive with `alarms`. */
+  readonly alarm?: (() => Effect.Effect<void, unknown, NoInfer<I> | NoInfer<O> | DurableObjectServices>) | undefined;
   /** Response for a `fetch` that died or failed unhandled. Default: plain `500`. */
   readonly onDefect?: ((cause: Cause.Cause<unknown>, request: Request) => Response) | undefined;
 }
@@ -656,8 +662,10 @@ export interface DurableObjectOptions<I = never, IE = never, O = never, OE = nev
   readonly object?: Layer.Layer<O, OE, NoInfer<I> | ObjectScopeServices> | undefined;
 }
 
-/** Instance of a `DurableObject.make` class. */
+/** Instance of a `DurableObject.make` class (structurally compatible with Cloudflare's `Rpc.DurableObjectBranded`). */
 export type DurableObjectInstance<P, I = never, O = never> = RpcInstanceMethods<P> & {
+  /** Cloudflare `Rpc.DurableObjectBranded` structural brand so `DurableObjectNamespace<MyDO>` typechecks without `cloudflare:workers`. */
+  readonly __DURABLE_OBJECT_BRAND: never;
   readonly ctx: any;
   readonly env: any;
   fetch(request: Request): Promise<Response>;
@@ -671,6 +679,17 @@ export type DurableObjectInstance<P, I = never, O = never> = RpcInstanceMethods<
    * `DurableObject.make(...)` to preserve existing plain multi-arg Cloudflare DO RPC contracts.
    */
   runRpc<A, E>(effect: Effect.Effect<A, E, I | O | DurableObjectServices>): Promise<A>;
+  /**
+   * Execute an Effect as a fresh `"fetch"` invocation on top of the isolate and object scopes,
+   * applying `request.signal` abort handling and `onDefect`. Useful when subclassing
+   * `DurableObject.make(...)` with custom `fetch(request)` overrides.
+   */
+  runFetch<E = never>(request: Request, effect: Effect.Effect<Response, E, I | O | DurableObjectServices>): Promise<Response>;
+  /**
+   * Execute an Effect as a fresh `"alarm"` invocation on top of the isolate and object scopes,
+   * rethrowing failures so workerd retries with backoff. Useful when subclassing `DurableObject.make(...)`.
+   */
+  runAlarm<E = never>(effect: Effect.Effect<void, E, I | O | DurableObjectServices>): Promise<void>;
 };
 
 /** Constructor returned by `DurableObject.make` (export it under the binding's `class_name`). */
@@ -807,6 +826,10 @@ export function make<
 
   const hibernation = options.hibernation as HibernationHandlers<unknown, unknown, any> | undefined;
   const alarms = options.alarms as AlarmHandlers<any, any> | undefined;
+  const rawAlarm = options.alarm;
+  if (alarms !== undefined && rawAlarm !== undefined) {
+    throw new RangeError("DurableObject.make: pass either `alarms` or `alarm`, not both");
+  }
 
   class DurableObjectImpl extends DurableObjectBase {
     static readonly rpc = options.rpc ?? {};
@@ -845,19 +868,12 @@ export function make<
 
     async fetch(request: Request): Promise<Response> {
       if (fetchFn === undefined) return noStore(404, "Not Found");
-      const exit = await run(this, "fetch", fetchFn(request), request);
-      if (Exit.isSuccess(exit)) return exit.value;
-      if (Cause.hasInterruptsOnly(exit.cause)) return new Response(null, { status: 499 });
-      if (options.onDefect !== undefined) return options.onDefect(exit.cause, request);
-      logUnhandled(exit.cause, "fetch");
-      return noStore(500, "Internal Server Error");
+      return this.runFetch(request, fetchFn(request));
     }
 
     async alarm(): Promise<void> {
-      if (alarms === undefined) return;
-      const exit = await run(this, "alarm", runDueAlarms(alarms));
-      // Rethrow so workerd retries the alarm with its own backoff.
-      if (Exit.isFailure(exit)) throw Cause.squash(exit.cause);
+      if (alarms !== undefined) return this.runAlarm(runDueAlarms(alarms));
+      if (rawAlarm !== undefined) return this.runAlarm(rawAlarm());
     }
 
     async webSocketMessage(ws: WebSocketLike, message: string | ArrayBuffer): Promise<void> {
@@ -896,6 +912,24 @@ export function make<
       const exit = await run(this, "rpc", effect);
       if (Exit.isSuccess(exit)) return exit.value;
       throw Cause.squash(exit.cause);
+    }
+
+    async runFetch<RE = never>(
+      request: Request,
+      effect: Effect.Effect<Response, RE, I | O | DurableObjectServices>,
+    ): Promise<Response> {
+      const exit = await run(this, "fetch", effect, request);
+      if (Exit.isSuccess(exit)) return exit.value;
+      if (Cause.hasInterruptsOnly(exit.cause)) return new Response(null, { status: 499 });
+      if (options.onDefect !== undefined) return options.onDefect(exit.cause, request);
+      logUnhandled(exit.cause, "fetch");
+      return noStore(500, "Internal Server Error");
+    }
+
+    async runAlarm<RE = never>(effect: Effect.Effect<void, RE, I | O | DurableObjectServices>): Promise<void> {
+      const exit = await run(this, "alarm", effect);
+      // Rethrow so workerd retries the alarm with its own backoff.
+      if (Exit.isFailure(exit)) throw Cause.squash(exit.cause);
     }
   }
 

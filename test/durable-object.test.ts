@@ -699,4 +699,64 @@ describe("Alarms", () => {
     expect(kv.get("count")).toBe(15);
     await expect(instance.fail()).rejects.toThrow("boom");
   });
+
+  test("raw alarm handler, runFetch, runAlarm, and mutual exclusion with alarms", async () => {
+    const fake = makeState();
+    const events: string[] = [];
+
+    const Poller = DurableObject.make({
+      name: "Poller",
+      alarm: () =>
+        Effect.gen(function* () {
+          const inv = yield* Invocation;
+          const doState = yield* DurableObjectState;
+          events.push(`alarm:${inv.kind}`);
+          yield* Effect.promise(() => doState.storage.setAlarm(500));
+        }),
+    });
+
+    const instance = new Poller(fake.state, {});
+    await instance.alarm();
+    expect(events).toEqual(["alarm:alarm"]);
+    expect(fake.alarm).toBe(500);
+
+    // Subclass runFetch & runAlarm
+    class Subclassed extends DurableObject.make({ name: "Subclassed" }) {
+      override fetch(request: Request): Promise<Response> {
+        return this.runFetch(
+          request,
+          Effect.gen(function* () {
+            const inv = yield* Invocation;
+            return new Response(`${inv.kind}:${new URL(request.url).pathname}`);
+          }),
+        );
+      }
+      override alarm(): Promise<void> {
+        return this.runAlarm(
+          Effect.gen(function* () {
+            const inv = yield* Invocation;
+            events.push(`sub:${inv.kind}`);
+          }),
+        );
+      }
+    }
+
+    const sub = new Subclassed(fake.state, {});
+    const res = await sub.fetch(new Request("https://do.test/ping"));
+    expect(await res.text()).toBe("fetch:/ping");
+    await sub.alarm();
+    expect(events).toEqual(["alarm:alarm", "sub:alarm"]);
+
+    // Structural brand check compatible with Cloudflare Rpc.DurableObjectBranded
+    const _branded: { readonly __DURABLE_OBJECT_BRAND: never } = sub;
+    expect(_branded).toBe(sub);
+
+    // Passing both `alarm` and `alarms` throws RangeError
+    expect(() =>
+      DurableObject.make({
+        alarm: () => Effect.void,
+        alarms: Alarms.handlers({ tick: { handler: () => Effect.void } }),
+      }),
+    ).toThrow(RangeError);
+  });
 });

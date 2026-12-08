@@ -339,3 +339,78 @@ describe("D1Session.middleware", () => {
     expect(opened).toEqual(["first-unconstrained", "bm-0001", "first-unconstrained"]);
   });
 });
+
+describe("Http auth and WebSocket helpers", () => {
+  test("timingSafeEqual, bearerToken, and verifySecret enforce constant-time fail-closed auth", () => {
+    expect(Http.timingSafeEqual("secret-123", "secret-123")).toBe(true);
+    expect(Http.timingSafeEqual("secret-123", "secret-124")).toBe(false);
+    expect(Http.timingSafeEqual("short", "much-longer-secret")).toBe(false);
+    expect(Http.timingSafeEqual("", "")).toBe(true);
+
+    expect(Http.bearerToken(new Request("https://w.test/", { headers: { Authorization: "Bearer tok-abc" } }))).toBe(
+      "tok-abc",
+    );
+    expect(Http.bearerToken(new Request("https://w.test/", { headers: { Authorization: "bearer   tok-xyz  " } }))).toBe(
+      "tok-xyz",
+    );
+    expect(Http.bearerToken(new Request("https://w.test/", { headers: { Authorization: "Basic abc" } }))).toBeUndefined();
+    expect(Http.bearerToken(new Request("https://w.test/"))).toBeUndefined();
+
+    const longSecret = "a".repeat(32);
+    expect(Http.verifySecret(longSecret, longSecret, 32)).toBe(true);
+    expect(Http.verifySecret(longSecret, "short", 32)).toBe(false);
+    expect(Http.verifySecret(null, longSecret, 32)).toBe(false);
+    expect(Http.verifySecret(longSecret, undefined, 32)).toBe(false);
+  });
+
+  test("isWebSocketUpgrade, upgradeWebSocket, and frameToBytes", () => {
+    expect(Http.isWebSocketUpgrade(new Request("https://w.test/", { headers: { Upgrade: "WebSocket" } }))).toBe(true);
+    expect(Http.isWebSocketUpgrade(new Request("https://w.test/"))).toBe(false);
+
+    const ab = new Uint8Array([1, 2, 3, 4]).buffer;
+    expect(Array.from(Http.frameToBytes(ab)!)).toEqual([1, 2, 3, 4]);
+    expect(Array.from(Http.frameToBytes(new Uint8Array(ab, 1, 2))!)).toEqual([2, 3]);
+    expect(Http.frameToBytes("text-frame")).toBeUndefined();
+
+    const prevPair = (globalThis as { WebSocketPair?: unknown }).WebSocketPair;
+    let accepted = false;
+    const fakeClient = { role: "client" };
+    const fakeServer = {
+      role: "server",
+      binaryType: "blob",
+      accept: () => {
+        accepted = true;
+      },
+    };
+    const OrigResponse = globalThis.Response;
+    class FakeWebSocketPair {
+      0 = fakeClient;
+      1 = fakeServer;
+    }
+    class FakeResponse {
+      readonly status: number;
+      readonly webSocket: unknown;
+      readonly headers: Headers;
+      constructor(_body: unknown, init?: { status?: number; webSocket?: unknown; headers?: Headers }) {
+        this.status = init?.status ?? 200;
+        this.webSocket = init?.webSocket;
+        this.headers = new Headers(init?.headers);
+      }
+    }
+    try {
+      (globalThis as { WebSocketPair?: unknown }).WebSocketPair = FakeWebSocketPair;
+      (globalThis as unknown as { Response: unknown }).Response = FakeResponse;
+      const upgraded = Http.upgradeWebSocket({ headers: { "sec-websocket-protocol": "mcsp-ack" } });
+      expect(accepted).toBe(true);
+      expect(fakeServer.binaryType).toBe("arraybuffer");
+      expect(upgraded.client as unknown).toBe(fakeClient);
+      expect(upgraded.server as unknown).toBe(fakeServer);
+      expect(upgraded.response.status).toBe(101);
+      expect((upgraded.response as unknown as { webSocket: unknown }).webSocket).toBe(fakeClient);
+      expect(upgraded.response.headers.get("sec-websocket-protocol")).toBe("mcsp-ack");
+    } finally {
+      (globalThis as { WebSocketPair?: unknown }).WebSocketPair = prevPair;
+      (globalThis as unknown as { Response: unknown }).Response = OrigResponse;
+    }
+  });
+});

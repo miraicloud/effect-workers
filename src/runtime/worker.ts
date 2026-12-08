@@ -77,11 +77,13 @@ export type WorkerOptions<I = never, IE = never> =
 
 /** Constructor of the `Cached` entrypoint (`export const Cached = app.Cached`). */
 export interface CachedEntrypointClass {
-  new (ctx: any, env: any): { fetch(request: Request): Promise<Response> };
+  new (ctx: any, env: any): { readonly __WORKER_ENTRYPOINT_BRAND: never; fetch(request: Request): Promise<Response> };
 }
 
 /** Instance shape of `app.Entrypoint` (a subclassable `WorkerEntrypoint` delegating to `app` + `runRpc`). */
 export interface WorkerEntrypointInstance<I = never> {
+  /** Cloudflare `Rpc.WorkerEntrypointBranded` structural brand so `Service<MyEntrypoint>` typechecks without `cloudflare:workers`. */
+  readonly __WORKER_ENTRYPOINT_BRAND: never;
   readonly ctx: ExecutionContextLike;
   readonly env: any;
   fetch(request: Request): Promise<Response>;

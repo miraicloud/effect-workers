@@ -696,6 +696,107 @@ export const methodNotAllowed = (
 export const headOf = (response: Response): Response =>
   new Response(null, { status: response.status, headers: response.headers });
 
+const secretTextEncoder = new TextEncoder();
+
+/**
+ * Constant-time UTF-8 string comparison for secrets and Bearer tokens.
+ * Does not short-circuit on length mismatch (compares up to `max(a.length, b.length)` bytes).
+ */
+export const timingSafeEqual = (a: string, b: string): boolean => {
+  const ab = secretTextEncoder.encode(a);
+  const bb = secretTextEncoder.encode(b);
+  const maxLen = Math.max(ab.byteLength, bb.byteLength);
+  let diff = ab.byteLength ^ bb.byteLength;
+  for (let i = 0; i < maxLen; i++) {
+    diff |= (ab[i] ?? 0) ^ (bb[i] ?? 0);
+  }
+  return diff === 0;
+};
+
+/** Extract the trimmed token from an `Authorization: Bearer <token>` header, or `undefined`. */
+export const bearerToken = (request: Request): string | undefined => {
+  const auth = request.headers.get("authorization");
+  if (!auth) return undefined;
+  const m = /^Bearer\s+(\S+)$/i.exec(auth.trim());
+  return m ? m[1] : undefined;
+};
+
+/**
+ * Verify a presented secret against an expected secret in constant time, enforcing a minimum
+ * expected secret length (default `1`) so misconfigured/empty secrets fail closed.
+ */
+export const verifySecret = (
+  presented: string | null | undefined,
+  expected: string | undefined,
+  minLength = 1,
+): boolean => {
+  if (!expected || expected.length < minLength || !presented) return false;
+  return timingSafeEqual(presented, expected);
+};
+
+/** Return `true` when `request` asks for a WebSocket upgrade (`Upgrade: websocket`). */
+export const isWebSocketUpgrade = (request: Request): boolean =>
+  (request.headers.get("upgrade") ?? "").toLowerCase() === "websocket";
+
+/** Options for `Http.upgradeWebSocket`. */
+export interface UpgradeWebSocketOptions {
+  /** Call `server.accept()` before returning (default `true`; pass `false` when using `ctx.acceptWebSocket` Hibernation). */
+  readonly accept?: boolean;
+  /** Set `server.binaryType` (default `"arraybuffer"`). */
+  readonly binaryType?: "arraybuffer" | "blob";
+  /** Optional extra headers on the `101 Switching Protocols` response (e.g. `Sec-WebSocket-Protocol`). */
+  readonly headers?: HttpHeadersInput;
+}
+
+/** Result of `Http.upgradeWebSocket`. */
+export interface UpgradedWebSocket<WS = WebSocket> {
+  readonly client: WS;
+  readonly server: WS;
+  readonly response: Response;
+}
+
+/**
+ * Create a Cloudflare `WebSocketPair`, configure `server` (`accept()` + `binaryType: "arraybuffer"` by default),
+ * and build the `101 Switching Protocols` response holding `client`.
+ */
+export const upgradeWebSocket = <WS = WebSocket>(
+  options: UpgradeWebSocketOptions = {},
+): UpgradedWebSocket<WS> => {
+  const Pair = (globalThis as { readonly WebSocketPair?: new () => { 0: WS; 1: WS } }).WebSocketPair;
+  if (Pair === undefined) {
+    throw new TypeError("Http.upgradeWebSocket: WebSocketPair is not available in this runtime");
+  }
+  const pair = new Pair();
+  const client = pair[0];
+  const server = pair[1];
+  const srv = server as unknown as { accept?: () => void; binaryType?: string };
+  if (options.accept !== false && typeof srv.accept === "function") {
+    srv.accept();
+  }
+  const binaryType = options.binaryType ?? "arraybuffer";
+  try {
+    srv.binaryType = binaryType;
+  } catch {
+    // ignore runtimes where binaryType is read-only
+  }
+  const headers = options.headers !== undefined ? new Headers() : undefined;
+  if (headers !== undefined) applyHeaders(headers, options.headers);
+  const init: ResponseInit & { webSocket: WS } =
+    headers !== undefined ? { status: 101, webSocket: client, headers } : { status: 101, webSocket: client };
+  return {
+    client,
+    server,
+    response: new Response(null, init),
+  };
+};
+
+/** Extract a zero-copy `Uint8Array` view from a binary WebSocket message payload (`ArrayBuffer` or `ArrayBufferView`). */
+export const frameToBytes = (data: unknown): Uint8Array | undefined => {
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  return undefined;
+};
+
 import { CacheControl } from "./cache/workers.ts";
 export { CacheControl };
 
@@ -716,4 +817,10 @@ export const Http = {
   errorJson,
   methodNotAllowed,
   headOf,
+  timingSafeEqual,
+  bearerToken,
+  verifySecret,
+  isWebSocketUpgrade,
+  upgradeWebSocket,
+  frameToBytes,
 } as const;
