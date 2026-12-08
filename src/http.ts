@@ -20,7 +20,7 @@
  *   defects become a problem `500` (or `ctx.passThroughOnException()`).
  */
 
-import { Cause, Context, Effect, Exit, Layer, Option, Scope, Stream } from "effect";
+import { Cause, Clock, Context, Duration, Effect, Exit, Layer, Option, Redacted, Schema, Scope, Stream } from "effect";
 import {
   HttpBody,
   HttpEffect,
@@ -797,6 +797,7 @@ export const headOf = (response: Response): Response =>
   new Response(null, { status: response.status, headers: response.headers });
 
 const secretTextEncoder = new TextEncoder();
+const secretTextDecoder = new TextDecoder();
 
 /**
  * Constant-time UTF-8 string comparison for secrets and Bearer tokens.
@@ -833,6 +834,239 @@ export const verifySecret = (
   if (!expected || expected.length < minLength || !presented) return false;
   return timingSafeEqual(presented, expected);
 };
+
+// -----------------------------------------------------------------------------
+// Zero-dep Web Crypto HMAC-SHA256 signed payload/header auth helpers
+// -----------------------------------------------------------------------------
+
+/** Failure reasons for `Http.signHmacPayload` and `Http.verifyHmacPayload`. */
+export type HmacAuthErrorReason =
+  | "Malformed"
+  | "InvalidSignature"
+  | "Expired"
+  | "NotYetValid"
+  | "InvalidPayload"
+  | "CryptoError";
+
+/** Typed error produced by `Http.signHmacPayload` and `Http.verifyHmacPayload`. */
+export class HmacAuthError extends Schema.TaggedError<HmacAuthError>()(
+  "@miraicloud/effect-workers/HmacAuthError",
+  {
+    reason: Schema.Literals([
+      "Malformed",
+      "InvalidSignature",
+      "Expired",
+      "NotYetValid",
+      "InvalidPayload",
+      "CryptoError",
+    ]),
+    message: Schema.String,
+  },
+) {}
+
+/** Secret accepted by `Http.signHmacPayload` and `Http.verifyHmacPayload`. */
+export type HmacSecret = string | Redacted.Redacted<string> | Uint8Array;
+
+/** Options for `Http.signHmacPayload`. */
+export interface SignHmacPayloadOptions {
+  /** Optional time-to-live; embeds `exp = iat + ttl` into the signed envelope. */
+  readonly ttl?: Duration.Input | undefined;
+}
+
+/** Options for `Http.verifyHmacPayload`. */
+export interface VerifyHmacPayloadOptions {
+  /** Maximum tolerated clock skew for future `iat` and `exp` grace. Default `0`. */
+  readonly maxSkew?: Duration.Input | undefined;
+  /** Maximum accepted token age (`now - iat > maxAge + maxSkew` → `"Expired"`). */
+  readonly maxAge?: Duration.Input | undefined;
+}
+
+const copyBytes = (bytes: Uint8Array): Uint8Array<ArrayBuffer> => {
+  const out = new Uint8Array(bytes.byteLength);
+  out.set(bytes);
+  return out;
+};
+
+const secretToBytes = (secret: HmacSecret): Effect.Effect<Uint8Array<ArrayBuffer>, HmacAuthError> =>
+  Effect.suspend(() => {
+    const raw = secret instanceof Uint8Array
+      ? secret
+      : Redacted.isRedacted(secret)
+      ? secretTextEncoder.encode(Redacted.value(secret))
+      : secretTextEncoder.encode(secret);
+    if (raw.byteLength === 0) {
+      return Effect.fail(new HmacAuthError({ reason: "CryptoError", message: "HMAC secret must not be empty" }));
+    }
+    return Effect.succeed(copyBytes(raw));
+  });
+
+const importHmacKey = (
+  keyBytes: Uint8Array<ArrayBuffer>,
+  usage: "sign" | "verify",
+): Effect.Effect<CryptoKey, HmacAuthError> =>
+  Effect.tryPromise({
+    try: () => crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, [usage]),
+    catch: (err) =>
+      new HmacAuthError({
+        reason: "CryptoError",
+        message: err instanceof Error ? err.message : String(err),
+      }),
+  });
+
+/**
+ * Encode `payload` with `schema` (JSON codec), stamp `iat` (and optional `exp` from `ttl`) using
+ * Effect `Clock`, and sign with Web Crypto HMAC-SHA256 into a compact `<b64url(envelope)>.<b64url(sig)>` token.
+ */
+export const signHmacPayload = <A, I>(
+  schema: Schema.Codec<A, I, never, never>,
+  payload: A,
+  secret: HmacSecret,
+  options?: SignHmacPayloadOptions,
+): Effect.Effect<string, HmacAuthError> =>
+  Effect.gen(function* () {
+    const codec = Schema.toCodecJson(schema);
+    const encoded = yield* Schema.encodeUnknownEffect(codec)(payload).pipe(
+      Effect.mapError((err) => new HmacAuthError({ reason: "InvalidPayload", message: err.message })),
+    );
+    const keyBytes = yield* secretToBytes(secret);
+    const iat = yield* Clock.currentTimeMillis;
+    let exp: number | undefined;
+    if (options?.ttl !== undefined) {
+      const ttlMs = Duration.toMillis(Duration.fromInputUnsafe(options.ttl));
+      if (!Number.isFinite(ttlMs) || ttlMs < 0) {
+        return yield* Effect.fail(
+          new HmacAuthError({ reason: "InvalidPayload", message: "ttl must be a finite non-negative duration" }),
+        );
+      }
+      exp = iat + ttlMs;
+    }
+    const envelope = exp !== undefined ? { p: encoded, iat, exp } : { p: encoded, iat };
+    const bodyB64 = toBase64Url(secretTextEncoder.encode(JSON.stringify(envelope)));
+    const key = yield* importHmacKey(keyBytes, "sign");
+    const sigBuf = yield* Effect.tryPromise({
+      try: () => crypto.subtle.sign("HMAC", key, copyBytes(secretTextEncoder.encode(bodyB64))),
+      catch: (err) =>
+        new HmacAuthError({
+          reason: "CryptoError",
+          message: err instanceof Error ? err.message : String(err),
+        }),
+    });
+    const sigB64 = toBase64Url(new Uint8Array(sigBuf));
+    return `${bodyB64}.${sigB64}`;
+  });
+
+/**
+ * Verify a `<b64url(envelope)>.<b64url(sig)>` HMAC-SHA256 token produced by `signHmacPayload`.
+ * Supports single secrets or key-rotation arrays (`string | Redacted<string> | Uint8Array`),
+ * constant-time `crypto.subtle.verify`, Effect `Clock` expiry/skew/maxAge checks, and `Schema` decoding.
+ */
+export const verifyHmacPayload = <A, I>(
+  schema: Schema.Codec<A, I, never, never>,
+  token: string,
+  secretOrSecrets: HmacSecret | ReadonlyArray<HmacSecret>,
+  options?: VerifyHmacPayloadOptions,
+): Effect.Effect<A, HmacAuthError> =>
+  Effect.gen(function* () {
+    if (typeof token !== "string") {
+      return yield* Effect.fail(new HmacAuthError({ reason: "Malformed", message: "Token must be a string" }));
+    }
+    const parts = token.trim().split(".");
+    if (parts.length !== 2 || !parts[0] || !parts[1]) {
+      return yield* Effect.fail(
+        new HmacAuthError({ reason: "Malformed", message: "Token must have <payload>.<signature> format" }),
+      );
+    }
+    const [bodyB64, sigB64] = parts;
+    const bodyBytes = fromBase64Url(bodyB64);
+    const sigBytes = fromBase64Url(sigB64);
+    if (bodyBytes === undefined || sigBytes === undefined || sigBytes.byteLength === 0) {
+      return yield* Effect.fail(new HmacAuthError({ reason: "Malformed", message: "Invalid base64url token encoding" }));
+    }
+
+    const secrets: ReadonlyArray<HmacSecret> = Array.isArray(secretOrSecrets)
+      ? secretOrSecrets
+      : [secretOrSecrets as HmacSecret];
+    if (secrets.length === 0) {
+      return yield* Effect.fail(new HmacAuthError({ reason: "CryptoError", message: "No HMAC secrets provided" }));
+    }
+
+    const dataBytes = copyBytes(secretTextEncoder.encode(bodyB64));
+    const sigCopy = copyBytes(sigBytes);
+    let verified = false;
+    for (const candidate of secrets) {
+      const keyBytes = yield* secretToBytes(candidate);
+      const key = yield* importHmacKey(keyBytes, "verify");
+      const ok = yield* Effect.tryPromise({
+        try: () => crypto.subtle.verify("HMAC", key, sigCopy, dataBytes),
+        catch: (err) =>
+          new HmacAuthError({
+            reason: "CryptoError",
+            message: err instanceof Error ? err.message : String(err),
+          }),
+      });
+      if (ok) {
+        verified = true;
+        break;
+      }
+    }
+    if (!verified) {
+      return yield* Effect.fail(
+        new HmacAuthError({ reason: "InvalidSignature", message: "HMAC signature verification failed" }),
+      );
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(secretTextDecoder.decode(bodyBytes));
+    } catch {
+      return yield* Effect.fail(new HmacAuthError({ reason: "Malformed", message: "Signed envelope is not valid JSON" }));
+    }
+    if (
+      typeof parsed !== "object" ||
+      parsed === null ||
+      Array.isArray(parsed) ||
+      !Object.hasOwn(parsed, "p") ||
+      typeof (parsed as { readonly iat?: unknown }).iat !== "number" ||
+      !Number.isFinite((parsed as { readonly iat: number }).iat)
+    ) {
+      return yield* Effect.fail(new HmacAuthError({ reason: "Malformed", message: "Signed envelope is missing iat or payload" }));
+    }
+    const rawExp = (parsed as { readonly exp?: unknown }).exp;
+    if (rawExp !== undefined && (typeof rawExp !== "number" || !Number.isFinite(rawExp))) {
+      return yield* Effect.fail(new HmacAuthError({ reason: "Malformed", message: "Signed envelope has invalid exp" }));
+    }
+
+    const iat = (parsed as { readonly iat: number }).iat;
+    const exp = rawExp as number | undefined;
+    const now = yield* Clock.currentTimeMillis;
+    const skewMs = options?.maxSkew !== undefined
+      ? Math.max(0, Duration.toMillis(Duration.fromInputUnsafe(options.maxSkew)))
+      : 0;
+
+    if (iat > now + skewMs) {
+      return yield* Effect.fail(
+        new HmacAuthError({ reason: "NotYetValid", message: `Token iat (${iat}) is in the future relative to ${now}` }),
+      );
+    }
+    if (exp !== undefined && now > exp + skewMs) {
+      return yield* Effect.fail(
+        new HmacAuthError({ reason: "Expired", message: `Token expired at ${exp} (now=${now})` }),
+      );
+    }
+    if (options?.maxAge !== undefined) {
+      const maxAgeMs = Duration.toMillis(Duration.fromInputUnsafe(options.maxAge));
+      if (now - iat > maxAgeMs + skewMs) {
+        return yield* Effect.fail(
+          new HmacAuthError({ reason: "Expired", message: `Token exceeded maxAge (${maxAgeMs} ms)` }),
+        );
+      }
+    }
+
+    const codec = Schema.toCodecJson(schema);
+    return yield* Schema.decodeUnknownEffect(codec)((parsed as { readonly p: unknown }).p).pipe(
+      Effect.mapError((err) => new HmacAuthError({ reason: "InvalidPayload", message: err.message })),
+    );
+  });
 
 /** Return `true` when `request` asks for a WebSocket upgrade (`Upgrade: websocket`). */
 export const isWebSocketUpgrade = (request: Request): boolean =>
@@ -897,7 +1131,7 @@ export const frameToBytes = (data: unknown): Uint8Array | undefined => {
   return undefined;
 };
 
-import { CacheControl } from "./cache/workers.ts";
+import { CacheControl, fromBase64Url, toBase64Url } from "./cache/workers.ts";
 export { CacheControl };
 
 /** Effect HTTP for `workerd`. */
@@ -923,6 +1157,8 @@ export const Http = {
   timingSafeEqual,
   bearerToken,
   verifySecret,
+  signHmacPayload,
+  verifyHmacPayload,
   isWebSocketUpgrade,
   upgradeWebSocket,
   frameToBytes,
