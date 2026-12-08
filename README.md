@@ -27,13 +27,13 @@ Cloudflare's `workerd` runtime violates core assumptions that Node/Bun Effect se
 
 | Subpath | Exports |
 | --- | --- |
-| `@miraicloud/effect-workers` | `Worker.make` (`fetch`/`queue`/`scheduled`/`email`/`tail`, `.Cached`, `.Entrypoint`), `Worker.env`, `Invocation`, `WaitUntil`, `Budget`, `MemoryBudget`, `Colo`, `ServerTiming`, `WorkersLogger`, `RpcExit`, `IsolateScheduler` |
-| `@miraicloud/effect-workers/http` | `Http.serve`, `Http.lazy`, `Http.handler`, `Http.stream`, `Http.onBodyEnd`, `Http.r2Response`, `D1Session`, `BodyScope`, `CacheControl`, plus CORS, JSON/error, constant-time secret auth, and WebSocket upgrade helpers |
-| `@miraicloud/effect-workers/cache` | `Cache.resource`, `MemoryCache` (byte-budgeted SIEVE L1 + `isolate` + `*Sync` + `budget` + `SizeOf`), `WorkersCache` (native Tiered Workers Cache L2 + `makeHandler` + `layerTest`), `TieredCache`, `Codec` |
+| `@miraicloud/effect-workers` | `Worker.make` (`fetch`/`queue`/`scheduled`/`email`/`tail`, `.Cached`, `.Entrypoint`), `Worker.env`, `Invocation`, `WaitUntil`, `Budget`, `CacheContext`, `ServiceBinding`, `MemoryBudget`, `Colo`, `ServerTiming`, `WorkersLogger`, `RpcExit`, `IsolateScheduler` |
+| `@miraicloud/effect-workers/http` | `Http.serve`, `Http.lazy`, `Http.handler`, `Http.stream`, `Http.onBodyEnd`, `Http.r2Response`, `D1Session`, `BodyScope`, `CacheControl`, `ServiceBinding` / `Http.forward`, dynamic allowlist CORS (`corsForRequest`/`preflightForRequest`/`withCorsForRequest`), Web Crypto HMAC-SHA256 auth (`signHmacPayload`/`verifyHmacPayload`), JSON/error, constant-time secret auth, and WebSocket upgrade helpers |
+| `@miraicloud/effect-workers/cache` | `Cache.resource`, `MemoryCache` (byte-budgeted SIEVE L1 + `isolate` + `*Sync` + `budget` + `SizeOf`), `WorkersCache` (native Tiered Workers Cache L2 + `makeHandler` with `tags`/`cdnCacheControl`/`vary` + `layerTest`), `TieredCache`, `Codec` |
 | `@miraicloud/effect-workers/queue` | `Queue.consumer`, `Queue.batchConsumer`, `Queue.sendBatch`, `Queue.retryDelaySeconds` |
-| `@miraicloud/effect-workers/durable-object` | `DurableObject.make`, `DurableObject.stub`, `DurableObject.namedStub`, `DurableObjectState`, `Hibernation`, `Alarms` |
+| `@miraicloud/effect-workers/durable-object` | `DurableObject.make`, `DurableObject.stub` & `DurableObject.namedStub` (`jurisdiction` + `locationHint`), `DurableObjectState`, `Hibernation`, `Alarms` |
 | `@miraicloud/effect-workers/entrypoint` | `Entrypoint.make`, `Entrypoint.props`, `Entrypoint.cached`, `EntrypointProps`, `Rpc.define`/`method`/`implement`/`stub`, `Workflow.make`, `Step` |
-| `@miraicloud/effect-workers/testing` | `WorkerTest.make` (`TestClock`, `drainWaitUntil`, in-memory `ctx.exports.Cached` simulator), `TestExecutionContext` |
+| `@miraicloud/effect-workers/testing` | `WorkerTest.make` (`TestClock`, `drainWaitUntil`, in-memory `ctx.exports.Cached` + `ctx.cache` purge/invalidate simulator), `DurableObjectTest.make` (in-memory SQLite + KV + `TestClock` alarms + WebSockets), `TestExecutionContext` |
 
 ---
 
@@ -75,6 +75,14 @@ To enable Tiered Workers Cache on `app.Cached`, configure `exports.Cached` in `w
 > ```
 >
 > This breaks circular type inference between `Cloudflare.Env` and `app.Cached`.
+
+> **Local pnpm checkout tip (`file:` vs `link:`)**: when testing a local checkout of `@miraicloud/effect-workers` from a pnpm workspace running a newer `effect` minor (e.g. `effect@4.2.x`), always use pnpm's **`file:`** protocol rather than `link:`:
+>
+> ```json
+> "@miraicloud/effect-workers": "file:../effect-workers"
+> ```
+>
+> `link:` symlinks directly to the repo's own `node_modules/effect` devDependency, causing TypeScript to see two `effect` instances and fail with `Property '[NodeInspectSymbol]' is missing in type 'Effect<...>'`. `file:` copies/hardlinks the package while isolating `peerDependencies` to your workspace's single `effect` version.
 
 ---
 
@@ -178,6 +186,8 @@ export const Cached: CachedEntrypointClass = app.Cached;
   - `Invocation`: `{ id, kind, startedAt, deadline, ray? }`
   - `WaitUntil`: `WaitUntil.fork(effect)` (timeout-bounded, defect-isolated) and `WaitUntil.toCallback` for bridging Promise APIs.
   - `Budget`: wall-clock deadline (`remainingMillis`, `checkDeadline`) and subrequest ceiling (`subrequest()`, `used()`) failing with `BudgetExceeded`.
+  - `CacheContext`: first-class `ctx.cache` invocation service (`CacheContext.purge({ tags, pathPrefixes, purgeEverything })`, `CacheContext.invalidate(...)`, `CacheContext.available`) failing with typed `CachePurgeError` (`"Unavailable" | "InvalidOptions" | "RuntimeError"`).
+  - `ServiceBinding`: `ServiceBinding.fetch(fetcher, request, { name?, desc?, mergeServerTiming?, signal?, countSubrequest? })` (also re-exported from `./http` and aliased as `Http.forward`) — accounts for `Budget.subrequest()`, records `ServerTiming`, optionally merges upstream `Server-Timing`, and maps transport failures to `ServiceBindingError`.
   - `MemoryBudget`: isolate-wide strictly non-queuing `MemoryBudget.tryAdmit(bytes)` with scoped release, time-boxed backstop (`maxHold`), and shared L1 cache reservations (`MemoryBudget.caches`).
   - `Colo`: `Option.fromNullishOr(request.cf?.colo)` with zero subrequests.
   - `ServerTiming`: per-invocation `ServerTiming.record` / `ServerTiming.measure`, plus pure helpers `ServerTiming.timed(effect)` → `[value, elapsedMs]`, `ServerTiming.parse(header)` (parses upstream `Server-Timing` headers), `ServerTiming.format`, `ServerTiming.merge`, `ServerTiming.append`, and `ServerTiming.withResponse`.
@@ -195,8 +205,10 @@ export const Cached: CachedEntrypointClass = app.Cached;
   - `Http.r2Response(obj, options?)`: zero-copy R2 pass-through preserving `Content-Length`, `ETag`, `Content-Type`, `206 Partial Content` / `Content-Range`, and `304` for bodiless precondition misses.
 - **D1 Sessions**: `D1Session.middleware(header?, fallback?)` + `D1Session.session(db)` round-trip `x-d1-bookmark` for read-your-writes consistency.
 - **Web Response, CORS, Auth & WebSocket helpers**:
-  - Responses & CORS: `Http.corsHeaders(opts?)`, `Http.preflight(opts?)`, `Http.withCors(res, opts?)`, `Http.json(body, opts?)`, `Http.text(body, opts?)`, `Http.errorJson(status, tag, msg, opts?)`, `Http.methodNotAllowed(allow, opts?)`, `Http.headOf(res)`, and `CacheControl` (`immutable`, `noStore`, `public(...)`).
-  - Constant-time auth: `Http.verifySecret(presented, expected, minLength?)`, `Http.bearerToken(request)`, `Http.timingSafeEqual(a, b)` (non-short-circuiting UTF-8 compare, fails closed on missing/short secrets).
+  - Responses & static CORS: `Http.corsHeaders(opts?)`, `Http.preflight(opts?)`, `Http.withCors(res, opts?)`, `Http.json(body, opts?)`, `Http.text(body, opts?)`, `Http.errorJson(status, tag, msg, opts?)`, `Http.methodNotAllowed(allow, opts?)`, `Http.headOf(res)`, and `CacheControl` (`immutable`, `noStore`, `public(maxAge, { mustRevalidate?, sMaxAge?, ... })`).
+  - Dynamic allowlist CORS: `Http.corsForRequest(req, { allowedOrigins, credentials?, ... })`, `Http.preflightForRequest(req, opts?)`, and `Http.withCorsForRequest(req, res, opts?)` — accepts `ReadonlyArray<string> | ReadonlySet<string> | ((origin: string) => boolean)`, never emits `Access-Control-Allow-Origin: *` with `credentials: true`, omits `Access-Control-Allow-Origin` when unmatched, and always merges `Origin` into `Vary` (case-insensitive dedup).
+  - Constant-time & HMAC-SHA256 auth: `Http.verifySecret(presented, expected, minLength?)`, `Http.bearerToken(request)`, `Http.timingSafeEqual(a, b)`, plus zero-dep Web Crypto `Http.signHmacPayload(schema, payload, secret, { ttl? })` and `Http.verifyHmacPayload(schema, token, secretOrSecrets, { maxSkew?, maxAge? })` (supporting `string | Redacted<string> | Uint8Array`, key-rotation secret arrays, Effect `Clock` expiry/skew checks, `Schema` decode, and typed `HmacAuthError`).
+  - Service Binding forwarding: `Http.forward` (`ServiceBinding.fetch`).
   - WebSockets: `Http.isWebSocketUpgrade(request)`, `Http.upgradeWebSocket(opts?)`, `Http.frameToBytes(data)`.
 
 ```ts
@@ -229,7 +241,7 @@ const app = Worker.make({
   - Zero-overhead `*Sync` hot-path API: `getSync`, `peekSync`, `hasSync`, `keysSync`, `entriesSync`, `setSync`, `deleteSync`, `pruneExpiredSync`, `evictWhileSync`, `clearSync`, `setMaxBytesSync`, and `statsSync`.
 - **`WorkersCache`** (native Tiered Workers Cache L2):
   - Outer service: `WorkersCache.make` / `WorkersCache.layer(fetcher, config?)` / `WorkersCache.layerTest(handler)` / `WorkersCache.layerPassthrough`, supporting deterministic sorted query URLs, `AbortSignal` forwarding (`signal`), and SHA-256 synthetic-`GET` caching for `POST` bodies `≤ 6 144 B` (with automatic `POST` bypass above the limit).
-  - Inner `Cached` entrypoint handler: `WorkersCache.makeHandler({ version, allowPaths, resolve, onError, shouldCache, defaultPolicy })` enforcing route/version allowlisting, SHA-256 payload integrity, `CacheControl` policy shaping, forced `no-store` on non-200 or `shouldCache === false`, and header hygiene (strips `authorization`, `cookie`, `x-api-key`, `set-cookie`, `pragma`, `server-timing`, `vary`, `access-control-*`).
+  - Inner `Cached` entrypoint handler: `WorkersCache.makeHandler({ version, allowPaths, resolve, onError, shouldCache, defaultPolicy })` enforcing route/version allowlisting, SHA-256 payload integrity, `Cache-Control` (`maxAge`, `sMaxAge`, `mustRevalidate`, `immutable`, `staleWhileRevalidate`), `Cache-Tag` (`tags`), `Cloudflare-CDN-Cache-Control` (`cdnCacheControl`), explicit `Vary` (`vary`), forced `no-store` (clearing `Cache-Tag` and `Cloudflare-CDN-Cache-Control`) on non-200 or `shouldCache === false`, and header hygiene.
 - **`TieredCache` & `Codec`**: composable look-aside L1 → L2 → origin (`TieredCacheOriginError` prevents double-loads on non-200 `Cached` answers) and typed byte codecs (`Codec.bytes`, `Codec.text`, `Codec.json(schema)`).
 
 ### Queues (`@miraicloud/effect-workers/queue`)
@@ -240,11 +252,11 @@ const app = Worker.make({
 ### Durable Objects (`@miraicloud/effect-workers/durable-object`)
 
 - **`DurableObject.make({ env?, isolate?, object?, objectTimeout?, rpc?, fetch?, hibernation?, alarms?, alarm?, onDefect? })`**:
-  - Builds the **Object scope** once per instance inside `ctx.blockConcurrencyWhile` (default `objectTimeout: "15 seconds"` → `ObjectScopeTimeout`), with access to `DurableObjectState`, raw `Env`, and `MemoryBudget`.
+  - Builds the **Object scope** once per instance inside `ctx.blockConcurrencyWhile` (tolerating partial/omitted unit-test `ctx` fakes cleanly when `blockConcurrencyWhile` is absent, with default `objectTimeout: "15 seconds"` → `ObjectScopeTimeout`), with access to `DurableObjectState`, raw `Env`, and `MemoryBudget`.
   - Structurally branded (`__DURABLE_OBJECT_BRAND`) so `DurableObjectNamespace<MyDO>` typechecks without importing `cloudflare:workers`.
   - Supports Schema-typed `rpc` methods returning `RpcExit` envelopes, `fetch`, WebSocket `hibernation`, SQLite-multiplexed `alarms` or a raw single-handler `alarm`, plus `this.runRpc(effect)`, `this.runFetch(request, effect)`, and `this.runAlarm(effect)` when subclassing `DurableObject.make(...)`.
-- **`DurableObject.stub(targetOrNamespace, rpc, name?)`**: typed `RpcExit` caller returning `Effect<A, E | RpcDefect>`.
-- **`DurableObject.namedStub(namespace, name, options?)`**: resolves `namespace.get(namespace.idFromName(name), options)` with optional `locationHint`.
+- **`DurableObject.stub(targetOrNamespace, rpc, name?, { locationHint?, jurisdiction? })`**: typed `RpcExit` caller returning `Effect<A, E | RpcDefect>`.
+- **`DurableObject.namedStub(namespace, name, { locationHint?, jurisdiction? })`**: resolves `namespace.jurisdiction?(...).get(idFromName(name), { locationHint })` with optional Cloudflare hard `jurisdiction` (`"eu"`, `"fedramp"`) and `locationHint`.
 - **`Hibernation`**: `Hibernation.handlers` (Schema-validated frames, `autoResponse`, `accept`), `Hibernation.attachment`, `Hibernation.serializeAttachment`, and `Hibernation.deserializeAttachment`.
 - **`Alarms`**: SQLite-backed named alarm multiplexer (`Alarms.handlers`, `Alarms.schedule`, `Alarms.cancel`, `Alarms.list`) over the Durable Object's single `storage.setAlarm`, with per-alarm retries and backoff.
 
@@ -283,7 +295,9 @@ test("caches products and round-trips 404 with a single origin load", async () =
 });
 ```
 
-`WorkerTest.make` drives every invocation (`fetch`, `queue`, `scheduled`, `email`, `tail`) on a shared `TestClock`, collects `ctx.waitUntil` promises (`drainWaitUntil()`), and simulates `ctx.exports.Cached` (honoring `s-maxage`, `stale-while-revalidate`, `no-store`, `cf-cache-status`, `age`, and props-keyed isolation).
+`WorkerTest.make` drives every invocation (`fetch`, `queue`, `scheduled`, `email`, `tail`) on a shared `TestClock`, collects `ctx.waitUntil` promises (`drainWaitUntil()`), simulates `ctx.exports.Cached` (honoring `Cloudflare-CDN-Cache-Control`, `s-maxage`, `stale-while-revalidate`, `no-store`, `cf-cache-status`, `age`, and props-keyed isolation), and wires `ctx.cache` (`purge({ tags, pathPrefixes, purgeEverything })` + `invalidate(...)` with `ETag`/`304` `REVALIDATED` support) directly against the in-memory cache store.
+
+`DurableObjectTest.make(MyDO, { env?, bindings?, sql?, id?, storage?, now? })` drives `DurableObject.make` classes (and subclasses) in both Bun (`bun:sqlite`) and Node 22.5+/24 (`node:sqlite`) with real in-memory SQLite (`SqlStorage` + `SqlStorageCursor`), full in-memory KV storage (`get`/`put`/`delete`/`list`/`deleteAll`), serialized `blockConcurrencyWhile`, `drainWaitUntil()`, `TestClock`-driven alarms (`triggerAlarm()`, `adjust()`), and WebSocket Hibernation (`acceptWebSocket`/`getWebSockets`/`setWebSocketAutoResponse`).
 
 ### 2. Real `workerd` Integration Tests (`@cloudflare/vitest-pool-workers`)
 

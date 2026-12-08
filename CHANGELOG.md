@@ -2,6 +2,26 @@
 
 All notable changes to `@miraicloud/effect-workers` are documented in this file.
 
+## Unreleased
+
+- **`.` (Core runtime)**:
+  - Exposed `ExecutionContextLike.cache` (`CacheContextLike`) and added first-class `CacheContext` invocation service (`CacheContext.purge`, `CacheContext.invalidate`, `CacheContext.available`) with typed `CachePurgeError` (`"Unavailable" | "InvalidOptions" | "RuntimeError"`).
+  - Added `ServiceBinding.fetch` and `ServiceBindingError` (also re-exported from `./http` and aliased as `Http.forward`) with automatic `Budget.subrequest()` accounting, `ServerTiming.timed` recording, optional upstream `Server-Timing` merging (`mergeServerTiming`), and `AbortSignal` forwarding.
+- **`./cache`**:
+  - Extended `WorkersCachePolicy` and `WorkersCacheControl` (`CacheControlOptions`) with `mustRevalidate`, `tags` (`Cache-Tag`), `cdnCacheControl` (`Cloudflare-CDN-Cache-Control`), and `vary` (`Vary`, explicitly preserved after default header stripping).
+  - Cleared `Cloudflare-CDN-Cache-Control` and `Cache-Tag` on uncacheable responses and updated `WorkersCache.layerTest` to honor `Cloudflare-CDN-Cache-Control` precedence.
+- **`./http`**:
+  - Added allowlist-based dynamic `Origin` CORS helpers (`AllowedOrigins`, `Http.corsForRequest`, `Http.preflightForRequest`, `Http.withCorsForRequest`) enforcing no `*` with `credentials: true` and always merging `Origin` into `Vary` (case-insensitive dedup).
+  - Added zero-dep Web Crypto HMAC-SHA256 signed payload/header auth helpers (`Http.signHmacPayload`, `Http.verifyHmacPayload`, `HmacAuthError`) supporting `string | Redacted<string> | Uint8Array`, key-rotation secret arrays, Effect `Clock` expiry/skew/`maxAge` checks, and Effect `Schema` encoding/decoding.
+- **`./durable-object`**:
+  - Guarded `blockConcurrencyWhile`, `setWebSocketAutoResponse`, and `waitUntil` in `DurableObject.make` so partial or omitted `ctx` fakes work cleanly in unit tests, and logged clear diagnostics when object-scope initialization fails.
+  - Added `jurisdiction?: string` support (`ns.jurisdiction(j)` before `idFromName` + `get`) alongside `locationHint` on `DurableObject.namedStub` and `DurableObject.stub`.
+- **`./testing`**:
+  - Wired simulated `ctx.cache` (`purge` + `invalidate` with `Cache-Tag` / `pathPrefixes` / `purgeEverything` and `ETag`/`304` `REVALIDATED` support) into `WorkerTest.make`.
+  - Added `DurableObjectTest.make` (and `DurableObjectTest.sqlite`) with zero-leak in-memory SQLite (`bun:sqlite` in Bun, `node:sqlite` in Node >=22.5), full in-memory KV storage, serialized `blockConcurrencyWhile`, `drainWaitUntil()`, `TestClock`-driven `triggerAlarm()` / `adjust()`, and WebSocket Hibernation support.
+- **Docs**:
+  - Documented the pnpm `file:` vs `link:` local linking gotcha for Effect v4 peer dependency deduplication in `README.md` and `CONTRIBUTING.md`.
+
 ## 0.1.0
 
 Initial public release (MIT licensed).
