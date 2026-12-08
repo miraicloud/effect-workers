@@ -80,7 +80,25 @@ export interface CachedEntrypointClass {
   new (ctx: any, env: any): { fetch(request: Request): Promise<Response> };
 }
 
-/** What `Worker.make` returns: an `ExportedHandler` plus `Cached`. */
+/** Instance shape of `app.Entrypoint` (a subclassable `WorkerEntrypoint` delegating to `app` + `runRpc`). */
+export interface WorkerEntrypointInstance<I = never> {
+  readonly ctx: ExecutionContextLike;
+  readonly env: any;
+  fetch(request: Request): Promise<Response>;
+  queue?(batch: any): Promise<void>;
+  scheduled?(controller: ScheduledControllerLike): Promise<void>;
+  email?(message: any): Promise<void>;
+  tail?(events: ReadonlyArray<any>): Promise<void>;
+  /** Execute an Effect as a fresh `"rpc"` invocation with stamped `Env` and isolate services. */
+  runRpc<A, E>(effect: Effect.Effect<A, E, I | WorkerServices>): Promise<A>;
+}
+
+/** Subclassable `WorkerEntrypoint` base class exposed as `app.Entrypoint`. */
+export interface WorkerEntrypointClass<I = never> {
+  new (ctx: any, env: any): WorkerEntrypointInstance<I>;
+}
+
+/** What `Worker.make` returns: an `ExportedHandler` plus `Cached` and subclassable `Entrypoint`. */
 export interface WorkerApp<I = never> {
   readonly fetch: (request: Request, env: unknown, ctx: ExecutionContextLike) => Promise<Response>;
   readonly queue?: (batch: any, env: unknown, ctx: ExecutionContextLike) => Promise<void>;
@@ -89,6 +107,8 @@ export interface WorkerApp<I = never> {
   readonly tail?: (events: ReadonlyArray<any>, env: unknown, ctx: ExecutionContextLike) => Promise<void>;
   /** `WorkerEntrypoint` serving every declared `Cache.resource` at `/c/<version>/<name>/<key>`. */
   readonly Cached: CachedEntrypointClass;
+  /** Subclassable `WorkerEntrypoint` delegating `fetch`/`scheduled`/`queue`/`email`/`tail` + `this.runRpc(effect)`. */
+  readonly Entrypoint: WorkerEntrypointClass<I>;
   /** The built isolate (non-enumerable). */
   readonly runtime: IsolateRuntime<I>;
 }
@@ -183,26 +203,59 @@ export function make<I = never, IE = never>(options: WorkerOptions<I, IE>): Work
     }
   }
 
+  class Entrypoint extends WorkerEntrypoint {
+    fetch(request: Request): Promise<Response> {
+      return fetch(request, this.env, this.ctx);
+    }
+
+    runRpc<A, E>(effect: Effect.Effect<A, E, I | WorkerServices>): Promise<A> {
+      return runInvocationOrThrow(runtime, { kind: "rpc", env: this.env, ctx: this.ctx }, effect);
+    }
+  }
+
   const app: Record<string, unknown> = { fetch };
   const { queue, scheduled, email, tail } = options;
   if (queue !== undefined) {
-    app.queue = (batch: any, env: unknown, ctx: ExecutionContextLike) =>
+    const queueHandler = (batch: any, env: unknown, ctx: ExecutionContextLike) =>
       runInvocationOrThrow(runtime, { kind: "queue", env, ctx }, queue(batch));
+    app.queue = queueHandler;
+    (Entrypoint.prototype as unknown as Record<string, unknown>).queue = function (this: Entrypoint, batch: any) {
+      return queueHandler(batch, this.env, this.ctx);
+    };
   }
   if (scheduled !== undefined) {
-    app.scheduled = (controller: ScheduledControllerLike, env: unknown, ctx: ExecutionContextLike) =>
+    const scheduledHandler = (controller: ScheduledControllerLike, env: unknown, ctx: ExecutionContextLike) =>
       runInvocationOrThrow(runtime, { kind: "cron", env, ctx }, scheduled(controller));
+    app.scheduled = scheduledHandler;
+    (Entrypoint.prototype as unknown as Record<string, unknown>).scheduled = function (
+      this: Entrypoint,
+      controller: ScheduledControllerLike,
+    ) {
+      return scheduledHandler(controller, this.env, this.ctx);
+    };
   }
   if (email !== undefined) {
-    app.email = (message: any, env: unknown, ctx: ExecutionContextLike) =>
+    const emailHandler = (message: any, env: unknown, ctx: ExecutionContextLike) =>
       runInvocationOrThrow(runtime, { kind: "email", env, ctx }, email(message));
+    app.email = emailHandler;
+    (Entrypoint.prototype as unknown as Record<string, unknown>).email = function (this: Entrypoint, message: any) {
+      return emailHandler(message, this.env, this.ctx);
+    };
   }
   if (tail !== undefined) {
-    app.tail = (events: ReadonlyArray<any>, env: unknown, ctx: ExecutionContextLike) =>
+    const tailHandler = (events: ReadonlyArray<any>, env: unknown, ctx: ExecutionContextLike) =>
       runInvocationOrThrow(runtime, { kind: "tail", env, ctx }, tail(events));
+    app.tail = tailHandler;
+    (Entrypoint.prototype as unknown as Record<string, unknown>).tail = function (
+      this: Entrypoint,
+      events: ReadonlyArray<any>,
+    ) {
+      return tailHandler(events, this.env, this.ctx);
+    };
   }
   // Non-enumerable: workerd only looks up handler names on the default export.
   Object.defineProperty(app, "Cached", { value: Cached, enumerable: false });
+  Object.defineProperty(app, "Entrypoint", { value: Entrypoint, enumerable: false });
   Object.defineProperty(app, "runtime", { value: runtime, enumerable: false });
   return app as unknown as WorkerApp<I>;
 }

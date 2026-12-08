@@ -49,6 +49,19 @@ export class WaitUntil extends Context.Service<WaitUntil, WaitUntilService>()("@
   /** Fork `effect` into `ctx.waitUntil` of the current invocation. */
   static readonly fork = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<void, never, Exclude<R, Scope.Scope> | WaitUntil> =>
     Effect.flatMap(Effect.service(WaitUntil), (w) => w.fork(effect));
+
+  /**
+   * Bridge `WaitUntil` into a synchronous `(promise: Promise<unknown>) => void` callback bound to
+   * the current invocation context (useful when calling Promise-based helpers from Effect).
+   */
+  static readonly toCallback: Effect.Effect<(promise: Promise<unknown>) => void, never, WaitUntil> =
+    Effect.flatMap(Effect.service(WaitUntil), (waitUntil) =>
+      Effect.withFiber((fiber) =>
+        Effect.succeed((promise: Promise<unknown>) => {
+          Effect.runSyncWith(fiber.context)(waitUntil.fork(Effect.promise(() => promise)));
+        }),
+      ),
+    );
 }
 
 /** Build the `WaitUntil` service for one invocation (allocates nothing until first `fork`). */
@@ -294,6 +307,22 @@ export const makeServerTiming = (): ServerTimingService => {
 export class ServerTiming extends Context.Service<ServerTiming, ServerTimingService>()(
   "@miraicloud/effect-workers/ServerTiming",
 ) {
+  /** Format an array of `ServerTimingEntry` items into an RFC 7230 `Server-Timing` header value. */
+  static readonly format = (entries: ReadonlyArray<ServerTimingEntry>): string =>
+    entries.map(formatEntry).join(", ");
+
+  /** Merge multiple `Server-Timing` header values (e.g. upstream + local), ignoring empty/nullish entries. */
+  static readonly merge = (...headers: ReadonlyArray<string | null | undefined>): string | undefined => {
+    const parts: string[] = [];
+    for (const h of headers) {
+      if (typeof h === "string") {
+        const trimmed = h.trim();
+        if (trimmed.length > 0) parts.push(trimmed);
+      }
+    }
+    return parts.length === 0 ? undefined : parts.join(", ");
+  };
+
   /** Record a metric. Does nothing when no collector is installed. */
   static readonly record = (name: string, dur?: number, desc?: string): Effect.Effect<void> =>
     Effect.map(Effect.serviceOption(ServerTiming), (st) => {

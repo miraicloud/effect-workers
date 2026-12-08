@@ -491,6 +491,177 @@ export class D1Session extends Context.Service<D1Session, D1SessionService>()("@
     Effect.map(Effect.service(D1Session), (s) => s.use(db.withSession(s.bookmark)));
 }
 
+// -----------------------------------------------------------------------------
+// Opinionated Web Response & CORS helpers
+// -----------------------------------------------------------------------------
+
+/** Standard header input accepted by Web `Response` helpers (zero DOM lib dependency). */
+export type HttpHeadersInput = Headers | ReadonlyArray<readonly [string, string]> | Readonly<Record<string, string>>;
+
+/** Options for CORS headers & preflight responses. */
+export interface CorsOptions {
+  /** `Access-Control-Allow-Origin`. Default `"*"`. */
+  readonly origin?: string;
+  /** `Access-Control-Allow-Methods`. Default `"GET, HEAD, POST, OPTIONS"`. */
+  readonly methods?: string;
+  /** `Access-Control-Allow-Headers`. Default `"authorization, x-api-key, content-type"`. */
+  readonly headers?: string;
+  /** `Access-Control-Expose-Headers`. Default `"*"`. */
+  readonly exposeHeaders?: string;
+  /** Optional `Access-Control-Max-Age` in seconds (preflight defaults to `86400`). */
+  readonly maxAge?: number;
+  /** Emit `Access-Control-Allow-Credentials: true` when `true`. */
+  readonly credentials?: boolean;
+}
+
+/** Default permissive public API CORS headers. */
+export const DEFAULT_CORS_HEADERS: Readonly<Record<string, string>> = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "GET, HEAD, POST, OPTIONS",
+  "access-control-allow-headers": "authorization, x-api-key, content-type",
+  "access-control-expose-headers": "*",
+};
+
+/** Build a CORS header record from defaults + optional overrides. */
+export const corsHeaders = (options?: CorsOptions): Record<string, string> => ({
+  "access-control-allow-origin": options?.origin ?? DEFAULT_CORS_HEADERS["access-control-allow-origin"]!,
+  "access-control-allow-methods": options?.methods ?? DEFAULT_CORS_HEADERS["access-control-allow-methods"]!,
+  "access-control-allow-headers": options?.headers ?? DEFAULT_CORS_HEADERS["access-control-allow-headers"]!,
+  "access-control-expose-headers": options?.exposeHeaders ?? DEFAULT_CORS_HEADERS["access-control-expose-headers"]!,
+  ...(options?.maxAge !== undefined ? { "access-control-max-age": String(options.maxAge) } : {}),
+  ...(options?.credentials === true ? { "access-control-allow-credentials": "true" } : {}),
+});
+
+/** Answer an `OPTIONS` CORS preflight with `204 No Content`. */
+export const preflight = (options?: CorsOptions): Response =>
+  new Response(null, {
+    status: 204,
+    headers: corsHeaders({ maxAge: 86400, ...options }),
+  });
+
+const applyHeaders = (target: Headers, extra: HttpHeadersInput | undefined): void => {
+  if (extra === undefined) return;
+  if (extra instanceof Headers) {
+    extra.forEach((value, key) => {
+      target.set(key, value);
+    });
+  } else if (Array.isArray(extra)) {
+    for (const [key, value] of extra) {
+      target.set(key, value);
+    }
+  } else {
+    for (const [key, value] of Object.entries(extra)) {
+      target.set(key, value);
+    }
+  }
+};
+
+const resolveCors = (cors: boolean | CorsOptions | undefined): Record<string, string> | undefined => {
+  if (cors === undefined || cors === false) return undefined;
+  return cors === true ? corsHeaders() : corsHeaders(cors);
+};
+
+/** Attach CORS headers to any Web `Response` without mutating the original response object. */
+export const withCors = (response: Response, options?: CorsOptions): Response => {
+  const headers = new Headers(response.headers);
+  applyHeaders(headers, corsHeaders(options));
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+};
+
+/** Options for `Http.json`. */
+export interface JsonResponseOptions {
+  readonly status?: number;
+  readonly headers?: HttpHeadersInput;
+  readonly cacheControl?: string;
+  readonly cors?: boolean | CorsOptions;
+}
+
+/** Build a UTF-8 JSON `Response` with optional CORS and `Cache-Control` headers. */
+export const json = (body: unknown, options: JsonResponseOptions = {}): Response => {
+  const headers = new Headers({ "content-type": "application/json; charset=utf-8" });
+  applyHeaders(headers, resolveCors(options.cors));
+  if (options.cacheControl !== undefined) headers.set("cache-control", options.cacheControl);
+  applyHeaders(headers, options.headers);
+  return new Response(JSON.stringify(body), {
+    status: options.status ?? 200,
+    headers,
+  });
+};
+
+/** Options for `Http.text`. */
+export interface TextResponseOptions {
+  readonly status?: number;
+  readonly headers?: HttpHeadersInput;
+  /** Defaults to `"no-store"`. */
+  readonly cacheControl?: string;
+  readonly cors?: boolean | CorsOptions;
+}
+
+/** Build a UTF-8 plain-text `Response` (defaults to `Cache-Control: no-store`). */
+export const text = (body: string, options: TextResponseOptions = {}): Response => {
+  const headers = new Headers({
+    "content-type": "text/plain; charset=utf-8",
+    "cache-control": options.cacheControl ?? "no-store",
+  });
+  applyHeaders(headers, resolveCors(options.cors));
+  applyHeaders(headers, options.headers);
+  return new Response(body, {
+    status: options.status ?? 200,
+    headers,
+  });
+};
+
+/** Options for `Http.errorJson`. */
+export interface ErrorJsonOptions {
+  readonly details?: Record<string, unknown>;
+  readonly headers?: HttpHeadersInput;
+  readonly cors?: boolean | CorsOptions;
+}
+
+/** Build a standardized `{ _tag, error, message, details? }` JSON error `Response` (`cache-control: no-store`). */
+export const errorJson = (
+  status: number,
+  tag: string,
+  message: string,
+  options: ErrorJsonOptions = {},
+): Response =>
+  json(
+    {
+      _tag: tag,
+      error: tag,
+      message,
+      ...(options.details !== undefined ? { details: options.details } : {}),
+    },
+    {
+      status,
+      cacheControl: "no-store",
+      ...(options.cors !== undefined ? { cors: options.cors } : {}),
+      ...(options.headers !== undefined ? { headers: options.headers } : {}),
+    },
+  );
+
+/** Build a standardized `405 MethodNotAllowed` JSON response with an `Allow` header. */
+export const methodNotAllowed = (
+  allow: string,
+  options: Omit<ErrorJsonOptions, "details"> = {},
+): Response => {
+  const headers = new Headers();
+  applyHeaders(headers, options.headers);
+  headers.set("allow", allow);
+  return errorJson(405, "MethodNotAllowed", `Allowed methods: ${allow}`, {
+    ...options,
+    headers,
+  });
+};
+
+/** Strip the body of a `Response` for `HEAD` requests while preserving status and headers. */
+export const headOf = (response: Response): Response =>
+  new Response(null, { status: response.status, headers: response.headers });
+
 /** Effect HTTP for `workerd`. */
 export const Http = {
   serve,
@@ -499,4 +670,12 @@ export const Http = {
   r2Response,
   onBodyEnd,
   withStreamEnd,
+  corsHeaders,
+  preflight,
+  withCors,
+  json,
+  text,
+  errorJson,
+  methodNotAllowed,
+  headOf,
 } as const;

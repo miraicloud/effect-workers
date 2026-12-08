@@ -44,6 +44,8 @@ export {
 export {
   type CachedEntrypointClass,
   type WorkerBaseOptions,
+  type WorkerEntrypointClass,
+  type WorkerEntrypointInstance,
   type WorkerOptionsWithIsolate,
   type ScheduledControllerLike,
   type WorkerApp,
