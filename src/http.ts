@@ -532,20 +532,28 @@ export class D1Session extends Context.Service<D1Session, D1SessionService>()("@
 /** Standard header input accepted by Web `Response` helpers (zero DOM lib dependency). */
 export type HttpHeadersInput = Headers | ReadonlyArray<readonly [string, string]> | Readonly<Record<string, string>>;
 
+/** Allowlist of permitted request origins for dynamic CORS reflection. */
+export type AllowedOrigins = ReadonlyArray<string> | ReadonlySet<string> | ((origin: string) => boolean);
+
 /** Options for CORS headers & preflight responses. */
 export interface CorsOptions {
-  /** `Access-Control-Allow-Origin`. Default `"*"`. */
-  readonly origin?: string;
+  /** Static `Access-Control-Allow-Origin`. Default `"*"` (ignored when `allowedOrigins` is set). */
+  readonly origin?: string | undefined;
+  /**
+   * Dynamic allowlist of permitted `Origin` values (array, `Set`, or predicate).
+   * Used by `corsForRequest`, `preflightForRequest`, and `withCorsForRequest`.
+   */
+  readonly allowedOrigins?: AllowedOrigins | undefined;
   /** `Access-Control-Allow-Methods`. Default `"GET, HEAD, POST, OPTIONS"`. */
-  readonly methods?: string;
+  readonly methods?: string | undefined;
   /** `Access-Control-Allow-Headers`. Default `"authorization, x-api-key, content-type"`. */
-  readonly headers?: string;
+  readonly headers?: string | undefined;
   /** `Access-Control-Expose-Headers`. Default `"*"`. */
-  readonly exposeHeaders?: string;
+  readonly exposeHeaders?: string | undefined;
   /** Optional `Access-Control-Max-Age` in seconds (preflight defaults to `86400`). */
-  readonly maxAge?: number;
-  /** Emit `Access-Control-Allow-Credentials: true` when `true`. */
-  readonly credentials?: boolean;
+  readonly maxAge?: number | undefined;
+  /** Emit `Access-Control-Allow-Credentials: true` when `true` (never combined with `*`). */
+  readonly credentials?: boolean | undefined;
 }
 
 /** Default permissive public API CORS headers. */
@@ -556,21 +564,95 @@ export const DEFAULT_CORS_HEADERS: Readonly<Record<string, string>> = {
   "access-control-expose-headers": "*",
 };
 
+const isOriginAllowed = (origin: string, allowedOrigins: AllowedOrigins): boolean => {
+  if (typeof allowedOrigins === "function") return allowedOrigins(origin) === true;
+  if (Array.isArray(allowedOrigins)) return allowedOrigins.includes(origin);
+  return (allowedOrigins as ReadonlySet<string>).has(origin);
+};
+
+const mergeVaryHeader = (existing: string | null | undefined, values: ReadonlyArray<string>): string => {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (raw: string): void => {
+    const token = raw.trim();
+    if (token.length === 0) return;
+    const key = token.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(token);
+  };
+  if (existing !== null && existing !== undefined) {
+    for (const part of existing.split(",")) add(part);
+  }
+  for (const v of values) {
+    for (const part of v.split(",")) add(part);
+  }
+  return out.join(", ");
+};
+
 /** Build a CORS header record from defaults + optional overrides. */
-export const corsHeaders = (options?: CorsOptions): Record<string, string> => ({
-  "access-control-allow-origin": options?.origin ?? DEFAULT_CORS_HEADERS["access-control-allow-origin"]!,
-  "access-control-allow-methods": options?.methods ?? DEFAULT_CORS_HEADERS["access-control-allow-methods"]!,
-  "access-control-allow-headers": options?.headers ?? DEFAULT_CORS_HEADERS["access-control-allow-headers"]!,
-  "access-control-expose-headers": options?.exposeHeaders ?? DEFAULT_CORS_HEADERS["access-control-expose-headers"]!,
-  ...(options?.maxAge !== undefined ? { "access-control-max-age": String(options.maxAge) } : {}),
-  ...(options?.credentials === true ? { "access-control-allow-credentials": "true" } : {}),
-});
+export const corsHeaders = (options?: CorsOptions): Record<string, string> => {
+  const credentials = options?.credentials === true;
+  const rawOrigin = options?.origin ?? DEFAULT_CORS_HEADERS["access-control-allow-origin"]!;
+  const allowOrigin = credentials && rawOrigin === "*" ? undefined : rawOrigin;
+  return {
+    ...(allowOrigin !== undefined ? { "access-control-allow-origin": allowOrigin } : {}),
+    "access-control-allow-methods": options?.methods ?? DEFAULT_CORS_HEADERS["access-control-allow-methods"]!,
+    "access-control-allow-headers": options?.headers ?? DEFAULT_CORS_HEADERS["access-control-allow-headers"]!,
+    "access-control-expose-headers": options?.exposeHeaders ?? DEFAULT_CORS_HEADERS["access-control-expose-headers"]!,
+    ...(options?.maxAge !== undefined ? { "access-control-max-age": String(options.maxAge) } : {}),
+    ...(credentials && allowOrigin !== undefined ? { "access-control-allow-credentials": "true" } : {}),
+  };
+};
+
+/**
+ * Build request-aware CORS headers with dynamic `Origin` allowlist matching and `Vary: Origin`.
+ *
+ * Security invariants:
+ * - Never emits `Access-Control-Allow-Origin: *` when `credentials: true`.
+ * - Reflects the request `Origin` only when matched by `allowedOrigins` (omits
+ *   `Access-Control-Allow-Origin` and `Access-Control-Allow-Credentials` when unmatched).
+ * - Always emits `Vary: Origin` so caches do not poison responses across origins.
+ */
+export const corsForRequest = (request: Request, options?: CorsOptions): Record<string, string> => {
+  const credentials = options?.credentials === true;
+  const reqOrigin = request.headers.get("origin")?.trim();
+  let allowOrigin: string | undefined;
+
+  if (options?.allowedOrigins !== undefined) {
+    if (reqOrigin && reqOrigin !== "*" && isOriginAllowed(reqOrigin, options.allowedOrigins)) {
+      allowOrigin = reqOrigin;
+    }
+  } else {
+    const candidate = options?.origin ?? DEFAULT_CORS_HEADERS["access-control-allow-origin"]!;
+    if (!(credentials && candidate === "*")) {
+      allowOrigin = candidate;
+    }
+  }
+
+  return {
+    ...(allowOrigin !== undefined ? { "access-control-allow-origin": allowOrigin } : {}),
+    "access-control-allow-methods": options?.methods ?? DEFAULT_CORS_HEADERS["access-control-allow-methods"]!,
+    "access-control-allow-headers": options?.headers ?? DEFAULT_CORS_HEADERS["access-control-allow-headers"]!,
+    "access-control-expose-headers": options?.exposeHeaders ?? DEFAULT_CORS_HEADERS["access-control-expose-headers"]!,
+    ...(options?.maxAge !== undefined ? { "access-control-max-age": String(options.maxAge) } : {}),
+    ...(credentials && allowOrigin !== undefined ? { "access-control-allow-credentials": "true" } : {}),
+    vary: "Origin",
+  };
+};
 
 /** Answer an `OPTIONS` CORS preflight with `204 No Content`. */
 export const preflight = (options?: CorsOptions): Response =>
   new Response(null, {
     status: 204,
     headers: corsHeaders({ maxAge: 86400, ...options }),
+  });
+
+/** Answer an `OPTIONS` CORS preflight for a specific `Request` (reflecting allowed `Origin` + `Vary: Origin`). */
+export const preflightForRequest = (request: Request, options?: CorsOptions): Response =>
+  new Response(null, {
+    status: 204,
+    headers: corsForRequest(request, { maxAge: 86400, ...options }),
   });
 
 const applyHeaders = (target: Headers, extra: HttpHeadersInput | undefined): void => {
@@ -599,6 +681,24 @@ const resolveCors = (cors: boolean | CorsOptions | undefined): Record<string, st
 export const withCors = (response: Response, options?: CorsOptions): Response => {
   const headers = new Headers(response.headers);
   applyHeaders(headers, corsHeaders(options));
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+};
+
+/**
+ * Attach request-aware CORS headers to any Web `Response` without mutating the original response,
+ * preserving and merging any existing `Vary` header values (e.g. `Accept` → `Accept, Origin`).
+ */
+export const withCorsForRequest = (request: Request, response: Response, options?: CorsOptions): Response => {
+  const headers = new Headers(response.headers);
+  const existingVary = headers.get("vary");
+  const cors = corsForRequest(request, options);
+  const { vary: _vary, ...rest } = cors;
+  applyHeaders(headers, rest);
+  headers.set("vary", mergeVaryHeader(existingVary, ["Origin"]));
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
@@ -810,8 +910,11 @@ export const Http = {
   onBodyEnd,
   withStreamEnd,
   corsHeaders,
+  corsForRequest,
   preflight,
+  preflightForRequest,
   withCors,
+  withCorsForRequest,
   json,
   text,
   errorJson,

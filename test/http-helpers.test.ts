@@ -38,6 +38,82 @@ describe("Http Web Response & CORS helpers", () => {
     expect(withCors.status).toBe(201);
     expect(withCors.headers.get("x-custom")).toBe("1");
     expect(withCors.headers.get("access-control-allow-origin")).toBe("*");
+
+    // Security invariant: never emit wildcard "*" with credentials: true
+    const badCreds = Http.corsHeaders({ credentials: true });
+    expect(badCreds["access-control-allow-origin"]).toBeUndefined();
+    expect(badCreds["access-control-allow-credentials"]).toBeUndefined();
+  });
+
+  test("corsForRequest, preflightForRequest, and withCorsForRequest enforce dynamic Origin allowlists and Vary: Origin", () => {
+    const allowedList = ["https://spooky.sh", "https://dashboard.spooky.sh"];
+    const allowedSet = new Set(allowedList);
+    const allowedFn = (o: string) => o.endsWith(".spooky.sh");
+
+    const reqAllowed = new Request("https://api.spooky.sh/v1", {
+      headers: { origin: "https://dashboard.spooky.sh" },
+    });
+    const reqBlocked = new Request("https://api.spooky.sh/v1", {
+      headers: { origin: "https://evil.example.com" },
+    });
+    const reqNoOrigin = new Request("https://api.spooky.sh/v1");
+    const reqStarOrigin = new Request("https://api.spooky.sh/v1", { headers: { origin: "*" } });
+
+    // Array allowlist match with credentials
+    const hArr = Http.corsForRequest(reqAllowed, { allowedOrigins: allowedList, credentials: true });
+    expect(hArr["access-control-allow-origin"]).toBe("https://dashboard.spooky.sh");
+    expect(hArr["access-control-allow-credentials"]).toBe("true");
+    expect(hArr.vary).toBe("Origin");
+
+    // Set allowlist match
+    const hSet = Http.corsForRequest(reqAllowed, { allowedOrigins: allowedSet, credentials: true });
+    expect(hSet["access-control-allow-origin"]).toBe("https://dashboard.spooky.sh");
+    expect(hSet.vary).toBe("Origin");
+
+    // Predicate allowlist match
+    const hFn = Http.corsForRequest(reqAllowed, { allowedOrigins: allowedFn, credentials: true });
+    expect(hFn["access-control-allow-origin"]).toBe("https://dashboard.spooky.sh");
+    expect(hFn.vary).toBe("Origin");
+
+    // Unmatched origin omits ACAO & credentials but ALWAYS emits Vary: Origin
+    const hBlocked = Http.corsForRequest(reqBlocked, { allowedOrigins: allowedList, credentials: true });
+    expect(hBlocked["access-control-allow-origin"]).toBeUndefined();
+    expect(hBlocked["access-control-allow-credentials"]).toBeUndefined();
+    expect(hBlocked.vary).toBe("Origin");
+
+    // Missing Origin header omits ACAO & credentials but still emits Vary: Origin
+    const hMissing = Http.corsForRequest(reqNoOrigin, { allowedOrigins: allowedList, credentials: true });
+    expect(hMissing["access-control-allow-origin"]).toBeUndefined();
+    expect(hMissing["access-control-allow-credentials"]).toBeUndefined();
+    expect(hMissing.vary).toBe("Origin");
+
+    // Literal "*" Origin is never reflected even if predicate returns true, and credentials + wildcard is forbidden
+    const hStar = Http.corsForRequest(reqStarOrigin, { allowedOrigins: () => true, credentials: true });
+    expect(hStar["access-control-allow-origin"]).toBeUndefined();
+    expect(hStar["access-control-allow-credentials"]).toBeUndefined();
+    const hStaticCreds = Http.corsForRequest(reqAllowed, { origin: "*", credentials: true });
+    expect(hStaticCreds["access-control-allow-origin"]).toBeUndefined();
+    expect(hStaticCreds["access-control-allow-credentials"]).toBeUndefined();
+
+    // preflightForRequest returns 204 with reflected origin, max-age=86400, and Vary: Origin
+    const pre = Http.preflightForRequest(reqAllowed, { allowedOrigins: allowedList, credentials: true });
+    expect(pre.status).toBe(204);
+    expect(pre.headers.get("access-control-allow-origin")).toBe("https://dashboard.spooky.sh");
+    expect(pre.headers.get("access-control-allow-credentials")).toBe("true");
+    expect(pre.headers.get("access-control-max-age")).toBe("86400");
+    expect(pre.headers.get("vary")).toBe("Origin");
+
+    // withCorsForRequest merges Vary cleanly without duplicating case-insensitively
+    const baseWithVary = new Response("ok", { headers: { vary: "Accept" } });
+    const merged = Http.withCorsForRequest(reqAllowed, baseWithVary, { allowedOrigins: allowedList, credentials: true });
+    expect(merged.headers.get("vary")).toBe("Accept, Origin");
+    expect(merged.headers.get("access-control-allow-origin")).toBe("https://dashboard.spooky.sh");
+    expect(baseWithVary.headers.get("vary")).toBe("Accept"); // original untouched
+
+    const baseAlreadyOrigin = new Response("ok", { headers: { vary: "Accept, origin, Accept-Encoding" } });
+    const deduped = Http.withCorsForRequest(reqBlocked, baseAlreadyOrigin, { allowedOrigins: allowedList });
+    expect(deduped.headers.get("vary")).toBe("Accept, origin, Accept-Encoding");
+    expect(deduped.headers.get("access-control-allow-origin")).toBeNull();
   });
 
   test("json, text, errorJson, methodNotAllowed, and headOf produce canonical responses", async () => {
