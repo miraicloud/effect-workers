@@ -100,11 +100,11 @@ export interface WorkerEntrypointClass<I = never> {
 
 /** What `Worker.make` returns: an `ExportedHandler` plus `Cached` and subclassable `Entrypoint`. */
 export interface WorkerApp<I = never> {
-  readonly fetch: (request: Request, env: unknown, ctx: ExecutionContextLike) => Promise<Response>;
-  readonly queue?: (batch: any, env: unknown, ctx: ExecutionContextLike) => Promise<void>;
-  readonly scheduled?: (controller: ScheduledControllerLike, env: unknown, ctx: ExecutionContextLike) => Promise<void>;
-  readonly email?: (message: any, env: unknown, ctx: ExecutionContextLike) => Promise<void>;
-  readonly tail?: (events: ReadonlyArray<any>, env: unknown, ctx: ExecutionContextLike) => Promise<void>;
+  readonly fetch: (request: Request, env: unknown, ctx?: ExecutionContextLike) => Promise<Response>;
+  readonly queue?: (batch: any, env: unknown, ctx?: ExecutionContextLike) => Promise<void>;
+  readonly scheduled?: (controller: ScheduledControllerLike, env: unknown, ctx?: ExecutionContextLike) => Promise<void>;
+  readonly email?: (message: any, env: unknown, ctx?: ExecutionContextLike) => Promise<void>;
+  readonly tail?: (events: ReadonlyArray<any>, env: unknown, ctx?: ExecutionContextLike) => Promise<void>;
   /** `WorkerEntrypoint` serving every declared `Cache.resource` at `/c/<version>/<name>/<key>`. */
   readonly Cached: CachedEntrypointClass;
   /** Subclassable `WorkerEntrypoint` delegating `fetch`/`scheduled`/`queue`/`email`/`tail` + `this.runRpc(effect)`. */
@@ -151,14 +151,14 @@ export function make<I = never, IE = never>(options: WorkerOptions<I, IE>): Work
     ? options.cached[FetchCompileId](runtime.context)
     : options.cached;
 
-  const fetch = async (request: Request, env: unknown, ctx: ExecutionContextLike): Promise<Response> => {
+  const fetch = async (request: Request, env: unknown, ctx?: ExecutionContextLike): Promise<Response> => {
     if (fetchFn === undefined) return noStore(404, "Not Found");
     const exit = await runInvocation(runtime, { kind: "fetch", env, ctx, request }, fetchFn(request));
     if (Exit.isSuccess(exit)) return exit.value;
     const squashed = Cause.squash(exit.cause);
     if (isPassThrough(squashed)) throw squashed.cause;
     if (options.passThroughOnException) {
-      ctx.passThroughOnException?.();
+      ctx?.passThroughOnException?.();
       throw squashed;
     }
     if (Cause.hasInterruptsOnly(exit.cause) || request.signal?.aborted) return new Response(null, { status: 499 });
@@ -216,7 +216,7 @@ export function make<I = never, IE = never>(options: WorkerOptions<I, IE>): Work
   const app: Record<string, unknown> = { fetch };
   const { queue, scheduled, email, tail } = options;
   if (queue !== undefined) {
-    const queueHandler = (batch: any, env: unknown, ctx: ExecutionContextLike) =>
+    const queueHandler = (batch: any, env: unknown, ctx?: ExecutionContextLike) =>
       runInvocationOrThrow(runtime, { kind: "queue", env, ctx }, queue(batch));
     app.queue = queueHandler;
     (Entrypoint.prototype as unknown as Record<string, unknown>).queue = function (this: Entrypoint, batch: any) {
@@ -224,7 +224,7 @@ export function make<I = never, IE = never>(options: WorkerOptions<I, IE>): Work
     };
   }
   if (scheduled !== undefined) {
-    const scheduledHandler = (controller: ScheduledControllerLike, env: unknown, ctx: ExecutionContextLike) =>
+    const scheduledHandler = (controller: ScheduledControllerLike, env: unknown, ctx?: ExecutionContextLike) =>
       runInvocationOrThrow(runtime, { kind: "cron", env, ctx }, scheduled(controller));
     app.scheduled = scheduledHandler;
     (Entrypoint.prototype as unknown as Record<string, unknown>).scheduled = function (
@@ -235,7 +235,7 @@ export function make<I = never, IE = never>(options: WorkerOptions<I, IE>): Work
     };
   }
   if (email !== undefined) {
-    const emailHandler = (message: any, env: unknown, ctx: ExecutionContextLike) =>
+    const emailHandler = (message: any, env: unknown, ctx?: ExecutionContextLike) =>
       runInvocationOrThrow(runtime, { kind: "email", env, ctx }, email(message));
     app.email = emailHandler;
     (Entrypoint.prototype as unknown as Record<string, unknown>).email = function (this: Entrypoint, message: any) {
@@ -243,7 +243,7 @@ export function make<I = never, IE = never>(options: WorkerOptions<I, IE>): Work
     };
   }
   if (tail !== undefined) {
-    const tailHandler = (events: ReadonlyArray<any>, env: unknown, ctx: ExecutionContextLike) =>
+    const tailHandler = (events: ReadonlyArray<any>, env: unknown, ctx?: ExecutionContextLike) =>
       runInvocationOrThrow(runtime, { kind: "tail", env, ctx }, tail(events));
     app.tail = tailHandler;
     (Entrypoint.prototype as unknown as Record<string, unknown>).tail = function (

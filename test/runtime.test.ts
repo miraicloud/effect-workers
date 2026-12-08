@@ -403,6 +403,18 @@ describe("other handlers", () => {
     expect(res.status).toBe(200);
     expect(await res.text()).toBe("r2-ok:/c/v2/manifest|frozen-ok");
   });
+
+  test("WorkerApp handlers work when ctx is omitted (direct 2-arg fetch/scheduled calls)", async () => {
+    const TestEnv = Worker.env<{ readonly TAG: string }>();
+    const app = Worker.make({
+      env: TestEnv,
+      fetch: () => Effect.map(TestEnv, (e) => new Response(e.TAG)),
+      passThroughOnException: false,
+    });
+    const res = await app.fetch(new Request("https://x.test/"), { TAG: "ok-no-ctx" });
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("ok-no-ctx");
+  });
 });
 
 describe("RpcExit", () => {
