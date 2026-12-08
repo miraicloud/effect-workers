@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { Config, Context, Effect, Exit, Layer, Redacted, Schema, Scope } from "effect";
+import { Config, Context, Effect, Exit, Layer, Option, Redacted, Schema, Scope } from "effect";
 import { WorkerEntrypoint } from "#cloudflare-workers";
 import {
   Budget,
@@ -15,6 +15,7 @@ import {
   MemoryBudget,
   RpcDefect,
   RpcExit,
+  ServerTiming,
   WaitUntil,
   Worker,
   type WorkersLogRecord,
@@ -445,5 +446,44 @@ describe("RpcExit", () => {
     expect(e2).toMatchObject({ message: "RpcExit: malformed envelope" });
     const e3 = await Effect.runPromise(Effect.flip(RpcExit.toEffect({ _tag: "Success", value: "x" }, { success: Event })));
     expect(e3).toMatchObject({ message: "RpcExit: failed to decode success" });
+  });
+});
+
+describe("Entrypoint.runFetch & ServerTiming.timed", () => {
+  test("worker.Entrypoint.runFetch provides fetch invocation metadata (ray, colo, stamped env) and ServerTiming.timed measures elapsed ms", async () => {
+    interface MyEnv {
+      readonly LABEL: string;
+    }
+    const MyEnv = Worker.env<MyEnv>();
+    const app = Worker.make({
+      name: "entrypoint-runfetch-test",
+      env: MyEnv,
+      fetch: () => Effect.succeed(new Response("default")),
+    });
+
+    class Internal extends app.Entrypoint {
+      override fetch(request: Request): Promise<Response> {
+        return this.runFetch(
+          request,
+          Effect.gen(function* () {
+            const env = yield* MyEnv;
+            const inv = yield* Invocation;
+            const colo = yield* Colo;
+            const [val, dur] = yield* ServerTiming.timed(Effect.succeed(`${env.LABEL}:${inv.kind}:${inv.ray}:${Option.getOrElse(colo, () => "none")}`));
+            const headers = new Headers({ "content-type": "text/plain" });
+            ServerTiming.append(headers, [{ name: "work", dur, desc: "ok" }]);
+            return new Response(val, { headers });
+          }),
+        );
+      }
+    }
+
+    const req = new Request("https://internal.test/check", { headers: { "cf-ray": "ray-123" } });
+    (req as { cf?: { colo?: string } }).cf = { colo: "IAD" };
+    const ep = new Internal({ waitUntil() {}, props: { key: "mcb1_test" } }, { LABEL: "v1" });
+    const res = await ep.fetch(req);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("v1:fetch:ray-123:IAD");
+    expect(res.headers.get("server-timing")).toMatch(/^work;dur=[\d.]+;desc="ok"$/);
   });
 });

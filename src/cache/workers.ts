@@ -99,6 +99,8 @@ export interface WorkersCacheGetOptions {
   readonly headers?: HeadersInput;
   /** Override cache version for this request. */
   readonly version?: string;
+  /** Optional `AbortSignal` forwarded to the underlying `WorkersFetcher` request. */
+  readonly signal?: AbortSignal | undefined;
 }
 
 /** Options for `WorkersCache.post`. */
@@ -602,7 +604,11 @@ const makeService = (fetcher: WorkersFetcher, config?: WorkersCacheConfig): Work
         const version = options?.version ?? defaultVersion;
         const url = buildCacheUrl(origin, version, path, options?.query);
         const headers = sanitizeRequestHeaders(options?.headers, stripSet);
-        const request = new Request(url, { method: "GET", headers });
+        const request = new Request(url, {
+          method: "GET",
+          headers,
+          ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+        });
         const response = yield* invoke(fetcher, request);
         const rawStatus = response.headers.get("cf-cache-status")?.trim().toUpperCase();
         return {
@@ -625,7 +631,12 @@ const makeService = (fetcher: WorkersFetcher, config?: WorkersCacheConfig): Work
           headers.set(bypassHeader, "1");
           const bodyCopy = new Uint8Array(bytes.byteLength);
           bodyCopy.set(bytes);
-          const request = new Request(url, { method: "POST", headers, body: bodyCopy });
+          const request = new Request(url, {
+            method: "POST",
+            headers,
+            body: bodyCopy,
+            ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+          });
           const response = yield* invoke(bypassFetcher, request);
           const rawStatus = response.headers.get("cf-cache-status")?.trim().toUpperCase() ?? "BYPASS";
           return {
@@ -645,7 +656,11 @@ const makeService = (fetcher: WorkersFetcher, config?: WorkersCacheConfig): Work
         });
         const url = buildCacheUrl(origin, version, path, options?.query, { _h: hash });
         headers.set(bodyHeader, toBase64Url(bytes));
-        const request = new Request(url, { method: "GET", headers });
+        const request = new Request(url, {
+          method: "GET",
+          headers,
+          ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+        });
         const response = yield* invoke(fetcher, request);
         const rawStatus = response.headers.get("cf-cache-status")?.trim().toUpperCase();
         return {
@@ -833,7 +848,11 @@ const makeTestService = (
         const version = options?.version ?? defaultVersion;
         const url = buildCacheUrl(origin, version, path, options?.query);
         const headers = sanitizeRequestHeaders(options?.headers, stripSet);
-        const request = new Request(url, { method: "GET", headers });
+        const request = new Request(url, {
+          method: "GET",
+          headers,
+          ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+        });
         const response = yield* runThroughSimulator(request);
         const rawStatus = response.headers.get("cf-cache-status")?.trim().toUpperCase();
         return {
@@ -856,7 +875,12 @@ const makeTestService = (
           headers.set(bypassHeader, "1");
           const bodyCopy = new Uint8Array(bytes.byteLength);
           bodyCopy.set(bytes);
-          const request = new Request(url, { method: "POST", headers, body: bodyCopy });
+          const request = new Request(url, {
+            method: "POST",
+            headers,
+            body: bodyCopy,
+            ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+          });
           const response = yield* runThroughSimulator(request);
           const rawStatus = response.headers.get("cf-cache-status")?.trim().toUpperCase() ?? "BYPASS";
           return {
@@ -873,7 +897,11 @@ const makeTestService = (
         });
         const url = buildCacheUrl(origin, version, path, options?.query, { _h: hash });
         headers.set(bodyHeader, toBase64Url(bytes));
-        const request = new Request(url, { method: "GET", headers });
+        const request = new Request(url, {
+          method: "GET",
+          headers,
+          ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+        });
         const response = yield* runThroughSimulator(request);
         const rawStatus = response.headers.get("cf-cache-status")?.trim().toUpperCase();
         return {

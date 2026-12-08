@@ -69,6 +69,12 @@ export interface MemoryCacheOptions<K = string, V = unknown> {
   /** Custom predicate identifying negative ("not found") values for `notFoundTtl`. */
   readonly isNotFound?: (value: V) => boolean;
   /**
+   * Optional callback invoked whenever an entry is evicted for room (`"capacity"`),
+   * swept as expired (`"expired"`), or removed by `evictWhileSync` (`"predicate"`).
+   * Not called on explicit `delete`, overwrite `set`, or `clear`.
+   */
+  readonly onEvict?: ((key: K, value: V, reason: "capacity" | "expired" | "predicate") => void) | undefined;
+  /**
    * In-flight deduplication mode for `getOrLoad`:
    * - `"none"` (default): Cloudflare Workers-safe; never shares fibers/promises across requests.
    * - `"in-flight"`: coalesces concurrent loads for the same key (safe on Node/Bun servers).
@@ -180,6 +186,10 @@ export interface MemoryCacheStore<K = string, V = unknown> extends MemoryCacheSe
   readonly setSync: (key: K, value: V, options?: MemoryCacheSetOptions & { readonly now?: number }) => boolean;
   /** Synchronous delete; returns `true` if the key was present. */
   readonly deleteSync: (key: K) => boolean;
+  /** Sweep all expired entries (`now >= staleUntil`), invoking `onEvict` for each; returns count removed. */
+  readonly pruneExpiredSync: (now?: number) => number;
+  /** Evict from the oldest-inserted end while `predicate(key, value)` holds, invoking `onEvict` for each. */
+  readonly evictWhileSync: (predicate: (key: K, value: V) => boolean) => number;
   /** Synchronous clear of all entries. */
   readonly clearSync: () => void;
   /** Synchronously rebalance `maxBytes`, immediately evicting via SIEVE if shrunk. */
@@ -305,6 +315,7 @@ const makeStore = <K = string, V = unknown>(options: MemoryCacheOptions<K, V>): 
   const defaultSwrMs = toMillisOptional(options.swr) ?? 0;
   const defaultNotFoundTtlMs = toMillisOptional(options.notFoundTtl);
   const isNotFound = options.isNotFound ?? (defaultIsNotFound as (v: V) => boolean);
+  const onEvict = options.onEvict;
   const coalesce: CoalesceMode = options.coalesce ?? "none";
 
   const map = new Map<K, SieveNode<K, V>>();
@@ -361,6 +372,7 @@ const makeStore = <K = string, V = unknown>(options: MemoryCacheOptions<K, V>): 
         hand = cur.prev;
         removeNode(cur);
         evictions++;
+        onEvict?.(cur.key, cur.value, "capacity");
         return true;
       }
       cur.visited = false;
@@ -475,6 +487,7 @@ const makeStore = <K = string, V = unknown>(options: MemoryCacheOptions<K, V>): 
     }
     if (now >= node.staleUntil) {
       removeNode(node);
+      onEvict?.(node.key, node.value, "expired");
       misses++;
       return Option.none();
     }
@@ -534,6 +547,35 @@ const makeStore = <K = string, V = unknown>(options: MemoryCacheOptions<K, V>): 
     if (node === undefined) return false;
     removeNode(node);
     return true;
+  };
+
+  const pruneExpiredSync = (now = Date.now()): number => {
+    let removed = 0;
+    let cur = tail;
+    while (cur !== null) {
+      const prev = cur.prev;
+      if (now >= cur.staleUntil) {
+        removeNode(cur);
+        onEvict?.(cur.key, cur.value, "expired");
+        removed++;
+      }
+      cur = prev;
+    }
+    return removed;
+  };
+
+  const evictWhileSync = (predicate: (key: K, value: V) => boolean): number => {
+    let removed = 0;
+    let cur = tail;
+    while (cur !== null) {
+      const prev = cur.prev;
+      if (!predicate(cur.key, cur.value)) break;
+      removeNode(cur);
+      onEvict?.(cur.key, cur.value, "predicate");
+      removed++;
+      cur = prev;
+    }
+    return removed;
   };
 
   const del = (key: K): Effect.Effect<boolean> => Effect.sync(() => deleteSync(key));
@@ -682,6 +724,8 @@ const makeStore = <K = string, V = unknown>(options: MemoryCacheOptions<K, V>): 
     entriesSync,
     setSync,
     deleteSync,
+    pruneExpiredSync,
+    evictWhileSync,
     clearSync,
     setMaxBytesSync,
     statsSync,

@@ -270,8 +270,8 @@ export const coloOf = (request: Request | undefined): Option.Option<string> =>
 /** One `Server-Timing` metric. */
 export interface ServerTimingEntry {
   readonly name: string;
-  readonly dur?: number;
-  readonly desc?: string;
+  readonly dur?: number | undefined;
+  readonly desc?: string | undefined;
 }
 
 /** Per-invocation `Server-Timing` collector. */
@@ -377,6 +377,12 @@ export class ServerTiming extends Context.Service<ServerTiming, ServerTimingServ
         st.value.record({ name, ...(dur !== undefined ? { dur } : {}), ...(desc !== undefined ? { desc } : {}) });
       }
     });
+
+  /** Run `effect` and return `[value, elapsedMs]` using Effect `Clock`. */
+  static readonly timed = <A, E, R>(
+    effect: Effect.Effect<A, E, R>,
+  ): Effect.Effect<readonly [A, number], E, R> =>
+    Effect.map(Effect.timed(effect), ([d, a]) => [a, Duration.toMillis(d)] as const);
 
   /** Time `effect` (with `Clock`) and record it under `name`. */
   static readonly measure =

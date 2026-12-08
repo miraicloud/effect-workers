@@ -486,4 +486,46 @@ describe("MemoryCache (SIEVE L1)", () => {
     expect(store.statsSync().entries).toBe(0);
     expect(store.statsSync().bytes).toBe(0);
   });
+
+  test("onEvict, pruneExpiredSync, and evictWhileSync fire only on capacity/expiry/predicate evictions", () => {
+    const events: Array<readonly [string, number, string]> = [];
+    const store = MemoryCache.isolate<string, number>({
+      name: "evict-hooks",
+      maxBytes: 30,
+      ttl: "10 seconds",
+      sizeOf: () => 10,
+      onEvict: (k, v, reason) => events.push([k, v, reason]),
+    });
+
+    store.setSync("a", 1, { now: 1_000 });
+    store.setSync("b", 2, { now: 2_000 });
+    store.setSync("c", 3, { now: 3_000 });
+    // Overwrite and explicit delete do not invoke onEvict
+    store.setSync("c", 30, { now: 3_000 });
+    store.deleteSync("c");
+    expect(events).toEqual([]);
+
+    store.setSync("c", 3, { now: 3_000 });
+    store.getSync("a", 3_500); // mark "a" visited so SIEVE evicts "b"
+    store.setSync("d", 4, { now: 4_000 });
+    expect(events).toEqual([["b", 2, "capacity"]]);
+
+    // evictWhileSync walks oldest-inserted first ("a" then "c")
+    expect(store.evictWhileSync((_, v) => v < 3)).toBe(1);
+    expect(events).toEqual([
+      ["b", 2, "capacity"],
+      ["a", 1, "predicate"],
+    ]);
+
+    // pruneExpiredSync sweeps entries whose ttl lapsed at `now`
+    expect(store.pruneExpiredSync(13_000)).toBe(1); // "c" expired at 13_000, "d" expires at 14_000
+    expect(events).toEqual([
+      ["b", 2, "capacity"],
+      ["a", 1, "predicate"],
+      ["c", 3, "expired"],
+    ]);
+    expect(store.peekSync("d", 13_000)).toBe(4);
+    store.clearSync();
+    expect(events).toHaveLength(3); // clear does not fire onEvict
+  });
 });

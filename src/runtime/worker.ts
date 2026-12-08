@@ -93,6 +93,8 @@ export interface WorkerEntrypointInstance<I = never> {
   tail?(events: ReadonlyArray<any>): Promise<void>;
   /** Execute an Effect as a fresh `"rpc"` invocation with stamped `Env` and isolate services. */
   runRpc<A, E>(effect: Effect.Effect<A, E, I | WorkerServices>): Promise<A>;
+  /** Execute an Effect as a fresh `"fetch"` invocation with stamped `Env`, `Colo`, `cf-ray`, and isolate services. */
+  runFetch<E = never>(request: Request, effect: Effect.Effect<Response, E, I | WorkerServices>): Promise<Response>;
 }
 
 /** Subclassable `WorkerEntrypoint` base class exposed as `app.Entrypoint`. */
@@ -212,6 +214,10 @@ export function make<I = never, IE = never>(options: WorkerOptions<I, IE>): Work
 
     runRpc<A, E>(effect: Effect.Effect<A, E, I | WorkerServices>): Promise<A> {
       return runInvocationOrThrow(runtime, { kind: "rpc", env: this.env, ctx: this.ctx }, effect);
+    }
+
+    runFetch<E = never>(request: Request, effect: Effect.Effect<Response, E, I | WorkerServices>): Promise<Response> {
+      return runInvocationOrThrow(runtime, { kind: "fetch", env: this.env, ctx: this.ctx, request }, effect);
     }
   }
 
