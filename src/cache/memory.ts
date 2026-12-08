@@ -166,14 +166,18 @@ export interface MemoryCacheService<K = string, V = unknown> {
  * TTL/SWR, and pure-data invariants.
  */
 export interface MemoryCacheStore<K = string, V = unknown> extends MemoryCacheService<K, V> {
-  /** Synchronous lookup (`Date.now()` clock); marks SIEVE `visited` and updates hit/miss stats. */
-  readonly getSync: (key: K) => V | undefined;
+  /** Synchronous lookup (defaults to `Date.now()`); marks SIEVE `visited` and updates hit/miss stats. */
+  readonly getSync: (key: K, now?: number) => V | undefined;
   /** Synchronous read without touching SIEVE `visited` state or hit/miss stats. */
-  readonly peekSync: (key: K) => V | undefined;
+  readonly peekSync: (key: K, now?: number) => V | undefined;
   /** Synchronous existence check without touching SIEVE `visited` state or stats. */
-  readonly hasSync: (key: K) => boolean;
-  /** Synchronous store (`Date.now()` clock); enforces pure-data invariant and byte budget. */
-  readonly setSync: (key: K, value: V, options?: MemoryCacheSetOptions) => boolean;
+  readonly hasSync: (key: K, now?: number) => boolean;
+  /** Non-expired keys currently held in the cache without touching SIEVE `visited` state or stats. */
+  readonly keysSync: (now?: number) => Array<K>;
+  /** Non-expired `[key, value]` entries currently held in the cache without touching SIEVE `visited` state or stats. */
+  readonly entriesSync: (now?: number) => Array<readonly [K, V]>;
+  /** Synchronous store (defaults to `Date.now()`); enforces pure-data invariant and byte budget. */
+  readonly setSync: (key: K, value: V, options?: MemoryCacheSetOptions & { readonly now?: number }) => boolean;
   /** Synchronous delete; returns `true` if the key was present. */
   readonly deleteSync: (key: K) => boolean;
   /** Synchronous clear of all entries. */
@@ -557,24 +561,40 @@ const makeStore = <K = string, V = unknown>(options: MemoryCacheOptions<K, V>): 
 
   const setMaxBytes = (newMaxBytes: number): Effect.Effect<void> => Effect.sync(() => setMaxBytesSync(newMaxBytes));
 
-  const getSync = (key: K): V | undefined => {
-    const entry = getWithMetaAt(key, Date.now());
+  const getSync = (key: K, now = Date.now()): V | undefined => {
+    const entry = getWithMetaAt(key, now);
     return Option.isSome(entry) ? entry.value.value : undefined;
   };
 
-  const peekSync = (key: K): V | undefined => {
+  const peekSync = (key: K, now = Date.now()): V | undefined => {
     const node = map.get(key);
-    if (node === undefined || Date.now() >= node.staleUntil) return undefined;
+    if (node === undefined || now >= node.staleUntil) return undefined;
     return node.value;
   };
 
-  const hasSync = (key: K): boolean => {
+  const hasSync = (key: K, now = Date.now()): boolean => {
     const node = map.get(key);
-    return node !== undefined && Date.now() < node.staleUntil;
+    return node !== undefined && now < node.staleUntil;
   };
 
-  const setSync = (key: K, value: V, setOpts?: MemoryCacheSetOptions): boolean =>
-    setAt(key, value, Date.now(), setOpts?.ttl, setOpts?.swr, undefined, setOpts?.bytes);
+  const keysSync = (now = Date.now()): Array<K> => {
+    const out: Array<K> = [];
+    for (const [k, node] of map) {
+      if (now < node.staleUntil) out.push(k);
+    }
+    return out;
+  };
+
+  const entriesSync = (now = Date.now()): Array<readonly [K, V]> => {
+    const out: Array<readonly [K, V]> = [];
+    for (const [k, node] of map) {
+      if (now < node.staleUntil) out.push([k, node.value]);
+    }
+    return out;
+  };
+
+  const setSync = (key: K, value: V, setOpts?: MemoryCacheSetOptions & { readonly now?: number }): boolean =>
+    setAt(key, value, setOpts?.now ?? Date.now(), setOpts?.ttl, setOpts?.swr, undefined, setOpts?.bytes);
 
   const loadAndStore = <E, R>(
     key: K,
@@ -658,6 +678,8 @@ const makeStore = <K = string, V = unknown>(options: MemoryCacheOptions<K, V>): 
     getSync,
     peekSync,
     hasSync,
+    keysSync,
+    entriesSync,
     setSync,
     deleteSync,
     clearSync,

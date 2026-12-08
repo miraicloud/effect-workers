@@ -4,7 +4,7 @@
 import { describe, expect, test } from "bun:test";
 import { Context, Effect, Layer } from "effect";
 import { ServerTiming, WaitUntil, Worker } from "../src/index.ts";
-import { CacheControl, WorkersCache } from "../src/cache.ts";
+import { CacheControl, MemoryCache, SizeOf, WorkersCache } from "../src/cache.ts";
 import { DurableObject } from "../src/durable-object.ts";
 import { Http } from "../src/http.ts";
 import { TestExecutionContext, WorkerTest } from "../src/testing.ts";
@@ -217,5 +217,29 @@ describe("Round 3 helpers: WorkersCache onError, CacheControl presets, DurableOb
       { id: "id:mainnet", opts: undefined },
       { id: "id:mainnet", opts: { locationHint: "wnam" } },
     ]);
+  });
+
+  test("MemoryCache.isolate keysSync, entriesSync, and explicit now override honor TTL without mutating stats", () => {
+    const store = MemoryCache.isolate<string, string>({
+      name: "test-sync",
+      maxBytes: 4096,
+      sizeOf: SizeOf.utf8,
+    });
+    store.setSync("perm", "a", { now: 1000 });
+    store.setSync("ephem", "b", { ttl: 500, now: 1000 });
+
+    expect(store.keysSync(1200)).toEqual(["perm", "ephem"]);
+    expect(store.entriesSync(1200)).toEqual([
+      ["perm", "a"],
+      ["ephem", "b"],
+    ]);
+    expect(store.keysSync(1600)).toEqual(["perm"]);
+    expect(store.entriesSync(1600)).toEqual([["perm", "a"]]);
+    expect(store.statsSync().hits).toBe(0);
+    expect(store.statsSync().misses).toBe(0);
+    expect(store.getSync("ephem", 1600)).toBeUndefined();
+    expect(store.getSync("perm", 1600)).toBe("a");
+    expect(store.statsSync().hits).toBe(1);
+    expect(store.statsSync().misses).toBe(1);
   });
 });
