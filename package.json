@@ -1,0 +1,95 @@
+{
+  "name": "@miraicloud/effect-workers",
+  "version": "0.1.0",
+  "description": "Effect v4 for Cloudflare Workers: a synchronous isolate scope and fresh invocation scope, cross-request I/O guards, Effect HTTP on workerd, pull-through two-tier caching, queues, Durable Objects, RPC entrypoints and Workflows.",
+  "keywords": [
+    "effect",
+    "cloudflare-workers",
+    "workerd",
+    "durable-objects",
+    "queues",
+    "workflows",
+    "tiered-cache",
+    "workers-cache",
+    "sieve",
+    "typescript"
+  ],
+  "homepage": "https://github.com/miraicloud/effect-workers#readme",
+  "bugs": {
+    "url": "https://github.com/miraicloud/effect-workers/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/miraicloud/effect-workers.git"
+  },
+  "license": "Apache-2.0",
+  "author": "Studio Mirai, LLC",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./http": {
+      "types": "./dist/http.d.ts",
+      "import": "./dist/http.js"
+    },
+    "./cache": {
+      "types": "./dist/cache.d.ts",
+      "import": "./dist/cache.js"
+    },
+    "./queue": {
+      "types": "./dist/queue.d.ts",
+      "import": "./dist/queue.js"
+    },
+    "./durable-object": {
+      "types": "./dist/durable-object.d.ts",
+      "import": "./dist/durable-object.js"
+    },
+    "./entrypoint": {
+      "types": "./dist/entrypoint.d.ts",
+      "import": "./dist/entrypoint.js"
+    },
+    "./testing": {
+      "types": "./dist/testing.d.ts",
+      "import": "./dist/testing.js"
+    }
+  },
+  "imports": {
+    "#cloudflare-workers": {
+      "types": "./src/runtime/cloudflare.ts",
+      "workerd": "./dist/runtime/cloudflare.workerd.js",
+      "bun": "./src/runtime/cloudflare.ts",
+      "default": "./dist/runtime/cloudflare.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test test/",
+    "check": "tsc --noEmit && bun test test/ && bun run build"
+  },
+  "peerDependencies": {
+    "effect": ">=4.1.5 <5"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.2",
+    "effect": "4.1.5",
+    "typescript": "5.9.3"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  }
+}
