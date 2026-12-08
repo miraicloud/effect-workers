@@ -140,18 +140,39 @@ export interface WorkersCacheService {
   ) => Effect.Effect<WorkersCacheResponse, WorkersCacheError>;
 }
 
-/** Cache-Control policy for `WorkersCache.makeHandler`. */
-export interface WorkersCachePolicy {
+/** Cache-Control directives formatted into `Cache-Control` or `Cloudflare-CDN-Cache-Control`. */
+export interface WorkersCacheControl {
   /** Browser/client TTL (`max-age=<seconds>`). Numbers are seconds; strings use Effect `Duration`. */
-  readonly maxAge?: number | Duration.Input;
+  readonly maxAge?: number | Duration.Input | undefined;
   /** Shared CDN/Tiered Cache TTL (`s-maxage=<seconds>`). Numbers are seconds; strings use Effect `Duration`. */
-  readonly sMaxAge?: number | Duration.Input;
+  readonly sMaxAge?: number | Duration.Input | undefined;
   /** Append `, immutable` (ideal for finalized/content-addressed payloads). */
-  readonly immutable?: boolean;
+  readonly immutable?: boolean | undefined;
+  /** Append `, must-revalidate` (useful with `maxAge: 0` when Cloudflare CDN holds a longer TTL). */
+  readonly mustRevalidate?: boolean | undefined;
   /** Append `, stale-while-revalidate=<seconds>`. Numbers are seconds; strings use Effect `Duration`. */
-  readonly staleWhileRevalidate?: number | Duration.Input;
-  /** Force `Cache-Control: no-store`. */
-  readonly noStore?: boolean;
+  readonly staleWhileRevalidate?: number | Duration.Input | undefined;
+  /** Force `no-store`. */
+  readonly noStore?: boolean | undefined;
+}
+
+/** Alias for `WorkersCacheControl` directives. */
+export type CacheControlOptions = WorkersCacheControl;
+
+/** Cache-Control, CDN Cache-Control, Cache-Tag, and Vary policy for `WorkersCache.makeHandler`. */
+export interface WorkersCachePolicy extends WorkersCacheControl {
+  /** Emit `Cache-Tag` header values (comma-separated, trimmed, deduplicated) for `ctx.cache.purge({ tags })`. */
+  readonly tags?: ReadonlyArray<string> | undefined;
+  /**
+   * Emit `Cloudflare-CDN-Cache-Control` independently of browser `Cache-Control`
+   * (e.g. browser `max-age=0, must-revalidate` while Cloudflare CDN caches `s-maxage=3600`).
+   */
+  readonly cdnCacheControl?: WorkersCacheControl | string | undefined;
+  /**
+   * Emit or merge into the `Vary` response header (e.g. `["Accept"]` for content negotiation).
+   * Applied after default header stripping so `Vary` is preserved only when explicitly requested.
+   */
+  readonly vary?: ReadonlyArray<string> | undefined;
 }
 
 /** Context passed to `resolve` and `shouldCache` inside `WorkersCache.makeHandler`. */
@@ -364,8 +385,8 @@ const toSeconds = (value: number | Duration.Input | undefined): number | undefin
   return Number.isFinite(ms) ? Math.max(0, Math.floor(ms / 1000)) : undefined;
 };
 
-/** Format a `WorkersCachePolicy` into a `Cache-Control` header string. */
-export const formatCacheControl = (policy: WorkersCachePolicy): string => {
+/** Format a `WorkersCacheControl` / `WorkersCachePolicy` into a `Cache-Control` header string. */
+export const formatCacheControl = (policy: WorkersCacheControl): string => {
   if (policy.noStore) return "no-store";
   const parts: string[] = ["public"];
   const maxAge = toSeconds(policy.maxAge);
@@ -373,9 +394,42 @@ export const formatCacheControl = (policy: WorkersCachePolicy): string => {
   const swr = toSeconds(policy.staleWhileRevalidate);
   if (maxAge !== undefined) parts.push(`max-age=${maxAge}`);
   if (sMaxAge !== undefined) parts.push(`s-maxage=${sMaxAge}`);
+  if (policy.mustRevalidate) parts.push("must-revalidate");
   if (policy.immutable) parts.push("immutable");
   if (swr !== undefined) parts.push(`stale-while-revalidate=${swr}`);
   return parts.length === 1 ? "no-store" : parts.join(", ");
+};
+
+const hasCacheControlDirectives = (policy: WorkersCacheControl): boolean =>
+  policy.noStore === true ||
+  policy.maxAge !== undefined ||
+  policy.sMaxAge !== undefined ||
+  policy.mustRevalidate === true ||
+  policy.immutable === true ||
+  policy.staleWhileRevalidate !== undefined;
+
+const mergeCommaTokens = (
+  existing: string | null,
+  extra: ReadonlyArray<string>,
+  caseInsensitive: boolean,
+): string | undefined => {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (raw: string): void => {
+    const token = raw.trim();
+    if (token.length === 0) return;
+    const key = caseInsensitive ? token.toLowerCase() : token;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(token);
+  };
+  if (existing !== null) {
+    for (const part of existing.split(",")) add(part);
+  }
+  for (const part of extra) {
+    for (const piece of part.split(",")) add(piece);
+  }
+  return out.length === 0 ? undefined : out.join(", ");
 };
 
 /** Opinionated `Cache-Control` header presets for Workers & Tiered Cache responses. */
@@ -387,7 +441,7 @@ export const CacheControl = {
   /** Format a `public, max-age=<seconds>` header (numbers are seconds; strings use Effect `Duration`). */
   public: (
     maxAge: number | Duration.Input,
-    options?: Omit<WorkersCachePolicy, "maxAge" | "noStore">,
+    options?: Omit<WorkersCacheControl, "maxAge" | "noStore">,
   ): string => formatCacheControl({ ...options, maxAge }),
 } as const;
 
@@ -562,10 +616,31 @@ const makeHandler = <Env = unknown>(
 
     if (!cacheable) {
       headers.set("cache-control", "no-store");
+      headers.delete("cloudflare-cdn-cache-control");
+      headers.delete("cache-tag");
     } else if (policy !== undefined) {
-      headers.set("cache-control", formatCacheControl(policy));
-    } else if (!headers.has("cache-control")) {
+      if (hasCacheControlDirectives(policy)) {
+        headers.set("cache-control", formatCacheControl(policy));
+      } else if (policy.cdnCacheControl === undefined && !headers.has("cache-control")) {
+        headers.set("cache-control", "no-store");
+      }
+      if (policy.cdnCacheControl !== undefined) {
+        const cdnHeader = typeof policy.cdnCacheControl === "string"
+          ? policy.cdnCacheControl
+          : formatCacheControl(policy.cdnCacheControl);
+        headers.set("cloudflare-cdn-cache-control", cdnHeader);
+      }
+      if (policy.tags !== undefined && policy.tags.length > 0) {
+        const mergedTags = mergeCommaTokens(headers.get("cache-tag"), policy.tags, false);
+        if (mergedTags !== undefined) headers.set("cache-tag", mergedTags);
+      }
+    } else if (!headers.has("cache-control") && !headers.has("cloudflare-cdn-cache-control")) {
       headers.set("cache-control", "no-store");
+    }
+
+    if (policy?.vary !== undefined && policy.vary.length > 0) {
+      const mergedVary = mergeCommaTokens(headers.get("vary"), policy.vary, true);
+      if (mergedVary !== undefined) headers.set("vary", mergedVary);
     }
 
     return new Response(response.body, {
@@ -810,7 +885,9 @@ const makeTestService = (
         catch: (err) => new WorkersCacheError({ reason: err instanceof Error ? err.message : String(err) }),
       });
       const headerPairs = [...originRes.headers.entries()];
-      const cc = parseCacheControl(originRes.headers.get("cache-control"));
+      const cc = parseCacheControl(
+        originRes.headers.get("cloudflare-cdn-cache-control") ?? originRes.headers.get("cache-control"),
+      );
       const ttlSeconds = cc.sMaxAge ?? cc.maxAge ?? 0;
       const swrSeconds = cc.swr ?? 0;
 

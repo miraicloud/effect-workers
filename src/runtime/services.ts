@@ -17,9 +17,25 @@ import {
   type Scope,
 } from "effect";
 import { MemoryCache, type MemoryCacheBudget } from "../cache/memory.ts";
-import { BudgetExceeded } from "./errors.ts";
+import { BudgetExceeded, CachePurgeError } from "./errors.ts";
 import { Invocation } from "./invocation.ts";
 import { scheduler } from "./scheduler.ts";
+
+/** Options accepted by Cloudflare Workers Caching `ctx.cache.purge(...)` and `ctx.cache.invalidate(...)`. */
+export interface CachePurgeOptions {
+  /** Purge or invalidate cached entries matching any of these `Cache-Tag` values. */
+  readonly tags?: ReadonlyArray<string> | undefined;
+  /** Purge or invalidate cached entries whose URL pathname starts with any of these prefixes (paths only). */
+  readonly pathPrefixes?: ReadonlyArray<string> | undefined;
+  /** Purge or invalidate all entries scoped to the calling Worker entrypoint (mutually exclusive with `tags` / `pathPrefixes`). */
+  readonly purgeEverything?: boolean | undefined;
+}
+
+/** Minimal `ctx.cache` (`WorkersCache` purge/invalidate API) shape on `ExecutionContext`. */
+export interface CacheContextLike {
+  purge(options: CachePurgeOptions): Promise<unknown>;
+  invalidate(options: CachePurgeOptions): Promise<unknown>;
+}
 
 /** Minimal `ExecutionContext` shape (no `@cloudflare/workers-types` dependency). */
 export interface ExecutionContextLike {
@@ -27,7 +43,88 @@ export interface ExecutionContextLike {
   passThroughOnException?(): void;
   readonly props?: unknown;
   readonly exports?: unknown;
+  readonly cache?: CacheContextLike | undefined;
 }
+
+// -----------------------------------------------------------------------------
+// CacheContext (`ctx.cache`)
+// -----------------------------------------------------------------------------
+
+/** Per-invocation Cloudflare Workers Caching (`ctx.cache`) purge/invalidate service. */
+export interface CacheContextService {
+  /** `true` when `ctx.cache` is available in this invocation. */
+  readonly available: boolean;
+  /** Hard-delete matching cached responses via `ctx.cache.purge(options)`. */
+  readonly purge: (options: CachePurgeOptions) => Effect.Effect<void, CachePurgeError>;
+  /** Soft-invalidate matching cached responses (mark stale for revalidation) via `ctx.cache.invalidate(options)`. */
+  readonly invalidate: (options: CachePurgeOptions) => Effect.Effect<void, CachePurgeError>;
+}
+
+/** `ctx.cache` (`purge` / `invalidate`) as a first-class Effect invocation service. */
+export class CacheContext extends Context.Service<CacheContext, CacheContextService>()(
+  "@miraicloud/effect-workers/CacheContext",
+) {
+  /** Hard-purge cached entries via the current invocation's `ctx.cache`. */
+  static readonly purge = (options: CachePurgeOptions): Effect.Effect<void, CachePurgeError, CacheContext> =>
+    Effect.flatMap(Effect.service(CacheContext), (c) => c.purge(options));
+
+  /** Soft-invalidate cached entries via the current invocation's `ctx.cache`. */
+  static readonly invalidate = (options: CachePurgeOptions): Effect.Effect<void, CachePurgeError, CacheContext> =>
+    Effect.flatMap(Effect.service(CacheContext), (c) => c.invalidate(options));
+
+  /** `true` when `ctx.cache` is available in the current invocation. */
+  static readonly available: Effect.Effect<boolean, never, CacheContext> =
+    Effect.map(Effect.service(CacheContext), (c) => c.available);
+}
+
+/** Build the `CacheContext` service for one invocation from `ctx?.cache`. */
+export const makeCacheContext = (ctx: ExecutionContextLike | undefined): CacheContextService => {
+  const cache = ctx?.cache;
+  const run = (
+    operation: "purge" | "invalidate",
+    options: CachePurgeOptions,
+  ): Effect.Effect<void, CachePurgeError> =>
+    Effect.suspend(() => {
+      const fn = cache?.[operation];
+      if (cache === undefined || typeof fn !== "function") {
+        return Effect.fail(
+          new CachePurgeError({
+            operation,
+            reason: "Unavailable",
+            message: `ctx.cache.${operation}() is not available in this invocation`,
+          }),
+        );
+      }
+      if (
+        options.purgeEverything === true &&
+        ((options.tags !== undefined && options.tags.length > 0) ||
+          (options.pathPrefixes !== undefined && options.pathPrefixes.length > 0))
+      ) {
+        return Effect.fail(
+          new CachePurgeError({
+            operation,
+            reason: "InvalidOptions",
+            message: "purgeEverything cannot be combined with tags or pathPrefixes",
+          }),
+        );
+      }
+      return Effect.tryPromise({
+        try: () => Promise.resolve(fn.call(cache, options)).then(() => undefined),
+        catch: (err) =>
+          new CachePurgeError({
+            operation,
+            reason: "RuntimeError",
+            message: err instanceof Error ? err.message : String(err),
+          }),
+      });
+    });
+
+  return {
+    available: cache !== undefined && typeof cache.purge === "function" && typeof cache.invalidate === "function",
+    purge: (options) => run("purge", options),
+    invalidate: (options) => run("invalidate", options),
+  };
+};
 
 // -----------------------------------------------------------------------------
 // WaitUntil
@@ -90,7 +187,7 @@ export const makeWaitUntil = (
             resolve();
           });
         });
-        if (ctx !== undefined) {
+        if (typeof ctx?.waitUntil === "function") {
           ctx.waitUntil(done);
         }
         return Effect.void;

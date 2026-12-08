@@ -66,3 +66,13 @@ export class BudgetExceeded extends Schema.TaggedError<BudgetExceeded>()(
     limit: Schema.Number,
   },
 ) {}
+
+/** Failed to purge or invalidate Cloudflare Workers Caching via `ctx.cache`. */
+export class CachePurgeError extends Schema.TaggedError<CachePurgeError>()(
+  "@miraicloud/effect-workers/CachePurgeError",
+  {
+    operation: Schema.Literals(["purge", "invalidate"]),
+    reason: Schema.Literals(["Unavailable", "InvalidOptions", "RuntimeError"]),
+    message: Schema.String,
+  },
+) {}

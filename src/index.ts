@@ -19,13 +19,23 @@ export {
   runInvocationOrThrow,
   type RuntimeOptions,
 } from "./runtime/engine.ts";
-export { BudgetExceeded, CrossRequestIoError, EnvValidationError, IsolateLayerAsyncError } from "./runtime/errors.ts";
+export {
+  BudgetExceeded,
+  CachePurgeError,
+  CrossRequestIoError,
+  EnvValidationError,
+  IsolateLayerAsyncError,
+} from "./runtime/errors.ts";
 export { Invocation, type InvocationInfo, type InvocationKind } from "./runtime/invocation.ts";
 export { RpcDefect, RpcExit, type RpcSchemas } from "./runtime/rpc-exit.ts";
 export { scheduler as IsolateScheduler } from "./runtime/scheduler.ts";
 export {
   Budget,
   type BudgetService,
+  CacheContext,
+  type CacheContextLike,
+  type CacheContextService,
+  type CachePurgeOptions,
   Colo,
   type ExecutionContextLike,
   MemoryBudget,

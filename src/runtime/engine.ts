@@ -31,10 +31,12 @@ import { Invocation, type InvocationInfo, type InvocationKind, nextInvocationId 
 import { runSyncDraining, scheduler } from "./scheduler.ts";
 import {
   Budget,
+  CacheContext,
   Colo,
   coloOf,
   type ExecutionContextLike,
   makeBudget,
+  makeCacheContext,
   makeServerTiming,
   makeWaitUntil,
   MemoryBudget,
@@ -50,6 +52,7 @@ export type InvocationServices =
   | import("./env.ts").Env
   | WaitUntil
   | Budget
+  | CacheContext
   | Colo
   | ServerTiming
   | MemoryBudget
@@ -188,6 +191,7 @@ export const makeInvocationContext = (
     Context.add(EnvTag, stampEnv(rawEnv, id)),
     Context.add(WaitUntil, makeWaitUntil(input.ctx, runtime.waitUntilTimeout)),
     Context.add(Budget, makeBudget(deadline, runtime.subrequests, runtime.wallClockMs ?? 0)),
+    Context.add(CacheContext, makeCacheContext(input.ctx)),
     Context.add(Colo, coloOf(input.request)),
     Context.add(ServerTiming, makeServerTiming()),
     Context.add(ConfigProvider.ConfigProvider, providerFor(rawEnv)),
