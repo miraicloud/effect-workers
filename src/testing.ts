@@ -16,6 +16,13 @@
 
 import { Clock, Context, type Duration, Effect, Scope } from "effect";
 import { TestClock } from "effect/testing";
+import type {
+  DurableObjectStateLike,
+  DurableObjectStorageLike,
+  SqlCursorLike,
+  SqlStorageLike,
+  WebSocketLike,
+} from "./durable-object.ts";
 import { ExtraContext } from "./runtime/engine.ts";
 import type { CacheContextLike, CachePurgeOptions, ExecutionContextLike } from "./runtime/services.ts";
 import type { ScheduledControllerLike, WorkerApp } from "./runtime/worker.ts";
@@ -431,4 +438,527 @@ const make = <I>(app: WorkerApp<I>, options: WorkerTestOptions = {}): WorkerTest
 /** Test harness for `Worker.make` apps. */
 export const WorkerTest = {
   make,
+} as const;
+
+// -----------------------------------------------------------------------------
+// DurableObjectTest (in-memory SQLite + KV + Alarms + WebSockets + TestClock)
+// -----------------------------------------------------------------------------
+
+/** Full structural `SqlStorageCursor` returned by `TestSqlStorage.exec`. */
+export interface TestSqlCursor extends SqlCursorLike, Iterable<Record<string, unknown>> {
+  readonly columnNames: Array<string>;
+  readonly rowsRead: number;
+  readonly rowsWritten: number;
+  toArray(): Array<Record<string, unknown>>;
+  one(): Record<string, unknown>;
+  raw(): IterableIterator<Array<unknown>>;
+  next(): IteratorResult<Record<string, unknown>, undefined>;
+  [Symbol.iterator](): IterableIterator<Record<string, unknown>>;
+}
+
+/** In-memory SQLite `SqlStorage` adapter for `DurableObjectTest`. */
+export interface TestSqlStorage extends SqlStorageLike {
+  exec(query: string, ...bindings: Array<unknown>): TestSqlCursor;
+  /** Close the underlying in-memory SQLite database. */
+  close(): void;
+}
+
+/** In-memory `DurableObjectStorage` (SQLite + KV + Alarms). */
+export interface TestDurableObjectStorage extends DurableObjectStorageLike {
+  readonly sql: TestSqlStorage;
+  get<T = unknown>(key: string): Promise<T | undefined>;
+  get<T = unknown>(keys: ReadonlyArray<string>): Promise<Map<string, T>>;
+  put<T>(key: string, value: T): Promise<void>;
+  put<T>(entries: Record<string, T>): Promise<void>;
+  delete(key: string): Promise<boolean>;
+  delete(keys: ReadonlyArray<string>): Promise<number>;
+  list<T = unknown>(options?: {
+    readonly start?: string;
+    readonly startAfter?: string;
+    readonly end?: string;
+    readonly prefix?: string;
+    readonly reverse?: boolean;
+    readonly limit?: number;
+  }): Promise<Map<string, T>>;
+  getAlarm(): Promise<number | null>;
+  setAlarm(scheduledTime: number | Date): Promise<void>;
+  deleteAlarm(): Promise<void>;
+  deleteAll(): Promise<void>;
+}
+
+/** Full in-memory `DurableObjectState` wired to `TestClock`, SQLite, KV, alarms, and WebSockets. */
+export interface TestDurableObjectState extends DurableObjectStateLike {
+  readonly storage: TestDurableObjectStorage;
+  readonly aborted: boolean;
+  readonly abortReason: string | undefined;
+  acceptWebSocket(ws: WebSocketLike, tags?: Array<string>): void;
+  getWebSockets(tag?: string): Array<WebSocketLike>;
+  getTags(ws: WebSocketLike): Array<string>;
+  setWebSocketAutoResponse(pair?: unknown): void;
+  getWebSocketAutoResponse(): unknown;
+  drainWaitUntil(): Promise<void>;
+}
+
+/** Options for `DurableObjectTest.make`. */
+export interface DurableObjectTestOptions {
+  /** Vars and secrets (merged with `bindings` into `env`). */
+  readonly env?: Readonly<Record<string, unknown>> | undefined;
+  /** Binding fakes (`DB`, `MEDIA`, queues, ...). */
+  readonly bindings?: Readonly<Record<string, unknown>> | undefined;
+  /** Durable Object id string or `{ toString, name? }`. Default `"test-do-id"`. */
+  readonly id?: string | { readonly toString: () => string; readonly name?: string | undefined } | undefined;
+  /**
+   * SQLite backing for `ctx.storage.sql`:
+   * - `true` (default): in-memory SQLite (`bun:sqlite` in Bun, `node:sqlite` in Node >=22.5).
+   * - `false`: disabled (calling `storage.sql.exec` throws).
+   * - custom `SqlStorageLike`: wrapped directly.
+   */
+  readonly sql?: boolean | SqlStorageLike | undefined;
+  /** Optional initial KV entries preloaded into `ctx.storage`. */
+  readonly storage?: Readonly<Record<string, unknown>> | undefined;
+  /** Initial `TestClock` time (epoch ms). Default `0`. */
+  readonly now?: number | undefined;
+}
+
+/** Options for `DurableObjectTest.triggerAlarm`. */
+export interface TriggerAlarmOptions {
+  /** When `true`, only fire if the scheduled alarm is already `<= TestClock` time (do not auto-advance clock). */
+  readonly onlyIfDue?: boolean | undefined;
+}
+
+/** A Durable Object instance under test. */
+export interface DurableObjectTest<T extends object = any> {
+  /** The constructed Durable Object instance (call RPC methods directly or wrap with `DurableObject.stub`). */
+  readonly instance: T;
+  /** In-memory `DurableObjectState` passed as `ctx`. */
+  readonly state: TestDurableObjectState;
+  /** Shortcut to `state.storage` (KV + SQLite + alarms). */
+  readonly storage: TestDurableObjectStorage;
+  /** Shortcut to `state.storage.sql`. */
+  readonly sql: TestSqlStorage;
+  /** Merged `env` + `bindings`. */
+  readonly env: Record<string, unknown>;
+  /** Shared `TestClock` driving `Clock`, `Alarms`, and `objectTimeout`. */
+  readonly clock: TestClock.TestClock;
+  /** Send an HTTP `Request` to `instance.fetch(request)`. */
+  readonly fetch: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+  /**
+   * Fire the scheduled storage alarm if one is armed. Returns `true` if `instance.alarm()` ran,
+   * `false` if no alarm was scheduled (or not due when `onlyIfDue: true`). By default, advances
+   * `TestClock` to the alarm's scheduled timestamp when it is still in the future.
+   */
+  readonly triggerAlarm: (options?: TriggerAlarmOptions) => Promise<boolean>;
+  /** Advance the shared `TestClock`. */
+  readonly adjust: (duration: Duration.Input) => Promise<void>;
+  /** Await every `waitUntil` promise registered so far (and those they register). */
+  readonly drainWaitUntil: () => Promise<void>;
+  /** Close the underlying in-memory SQLite database. */
+  readonly dispose: () => void;
+}
+
+const makeCursor = (
+  rows: ReadonlyArray<Record<string, unknown>>,
+  columnNames: Array<string>,
+  rowsRead: number,
+  rowsWritten: number,
+): TestSqlCursor => {
+  let idx = 0;
+  const normalized = rows.map((row) => Object.assign({}, row));
+  const cursor: TestSqlCursor = {
+    columnNames,
+    rowsRead,
+    rowsWritten,
+    toArray: () => normalized.slice(idx),
+    one: () => {
+      const remaining = normalized.slice(idx);
+      if (remaining.length !== 1) {
+        throw new Error(`SqlStorageCursor.one(): expected exactly 1 row, got ${remaining.length}`);
+      }
+      idx = normalized.length;
+      return remaining[0]!;
+    },
+    *raw(): IterableIterator<Array<unknown>> {
+      const cols = columnNames.length > 0 ? columnNames : (normalized[0] !== undefined ? Object.keys(normalized[0]) : []);
+      while (idx < normalized.length) {
+        const row = normalized[idx++]!;
+        yield cols.map((c) => row[c]);
+      }
+    },
+    next: (): IteratorResult<Record<string, unknown>, undefined> => {
+      if (idx < normalized.length) {
+        return { done: false, value: normalized[idx++]! };
+      }
+      return { done: true, value: undefined };
+    },
+    [Symbol.iterator](): IterableIterator<Record<string, unknown>> {
+      return cursor as IterableIterator<Record<string, unknown>>;
+    },
+  };
+  return cursor;
+};
+
+const hasMultipleStatements = (sql: string): boolean => {
+  const stripped = sql
+    .replace(/--[^\n]*/g, "")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/'(?:''|[^'])*'/g, "")
+    .replace(/"(?:""|[^"])*"/g, "")
+    .trim()
+    .replace(/;+\s*$/, "");
+  return stripped.includes(";");
+};
+
+const normalizeBinding = (value: unknown): unknown => {
+  if (value === undefined) return null;
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  return value;
+};
+
+interface BunSqliteStatement {
+  readonly columnNames: Array<string>;
+  all(...params: Array<unknown>): Array<Record<string, unknown>>;
+  run(...params: Array<unknown>): { readonly changes?: number };
+}
+
+interface BunSqliteDatabase {
+  exec(sql: string): void;
+  query(sql: string): BunSqliteStatement;
+  close(): void;
+}
+
+interface NodeSqliteStatement {
+  columns(): Array<{ readonly name: string }>;
+  all(...params: Array<unknown>): Array<Record<string, unknown>>;
+  run(...params: Array<unknown>): { readonly changes?: number | bigint };
+}
+
+interface NodeSqliteDatabase {
+  exec(sql: string): void;
+  prepare(sql: string): NodeSqliteStatement;
+  close(): void;
+}
+
+const getBuiltin = (specifier: string): Record<string, unknown> | undefined => {
+  const proc = (globalThis as { readonly process?: { readonly getBuiltinModule?: (id: string) => unknown } }).process;
+  if (typeof proc?.getBuiltinModule === "function") {
+    try {
+      const mod = proc.getBuiltinModule(specifier);
+      if (mod !== undefined && mod !== null) return mod as Record<string, unknown>;
+    } catch {
+      // fall through
+    }
+  }
+  const meta = import.meta as unknown as { readonly require?: (id: string) => unknown };
+  if (typeof meta.require === "function") {
+    try {
+      const mod = meta.require(specifier);
+      if (mod !== undefined && mod !== null) return mod as Record<string, unknown>;
+    } catch {
+      // fall through
+    }
+  }
+  return undefined;
+};
+
+/** Create an in-memory SQLite `TestSqlStorage` using `bun:sqlite` (Bun) or `node:sqlite` (Node >=22.5). */
+const createSqliteStorage = (): TestSqlStorage => {
+  const bunSqlite = getBuiltin("bun:sqlite") as { readonly Database?: new (path: string) => BunSqliteDatabase } | undefined;
+  if (typeof bunSqlite?.Database === "function") {
+    const db = new bunSqlite.Database(":memory:");
+    let closed = false;
+    return {
+      exec(query: string, ...bindings: Array<unknown>): TestSqlCursor {
+        const params = bindings.map(normalizeBinding);
+        if (params.length === 0 && hasMultipleStatements(query)) {
+          db.exec(query);
+          return makeCursor([], [], 0, 0);
+        }
+        const stmt = db.query(query);
+        const cols = Array.isArray(stmt.columnNames) ? [...stmt.columnNames] : [];
+        if (cols.length > 0) {
+          const rows = stmt.all(...params);
+          return makeCursor(rows, cols, rows.length, 0);
+        }
+        const info = stmt.run(...params);
+        return makeCursor([], [], 0, Number(info?.changes ?? 0));
+      },
+      close(): void {
+        if (!closed) {
+          closed = true;
+          db.close();
+        }
+      },
+    };
+  }
+
+  const nodeSqlite = getBuiltin("node:sqlite") as
+    | { readonly DatabaseSync?: new (path: string) => NodeSqliteDatabase }
+    | undefined;
+  if (typeof nodeSqlite?.DatabaseSync === "function") {
+    const db = new nodeSqlite.DatabaseSync(":memory:");
+    let closed = false;
+    return {
+      exec(query: string, ...bindings: Array<unknown>): TestSqlCursor {
+        const params = bindings.map(normalizeBinding);
+        if (params.length === 0 && hasMultipleStatements(query)) {
+          db.exec(query);
+          return makeCursor([], [], 0, 0);
+        }
+        const stmt = db.prepare(query);
+        const cols = stmt.columns().map((c) => c.name);
+        if (cols.length > 0) {
+          const rows = stmt.all(...params);
+          return makeCursor(rows, cols, rows.length, 0);
+        }
+        const info = stmt.run(...params);
+        return makeCursor([], [], 0, Number(info?.changes ?? 0));
+      },
+      close(): void {
+        if (!closed) {
+          closed = true;
+          db.close();
+        }
+      },
+    };
+  }
+
+  throw new Error(
+    "DurableObjectTest: no in-memory SQLite runtime available (requires Bun bun:sqlite or Node >=22.5 node:sqlite)",
+  );
+};
+
+const wrapCustomSql = (custom: SqlStorageLike): TestSqlStorage => ({
+  exec(query: string, ...bindings: Array<unknown>): TestSqlCursor {
+    const cursor = custom.exec(query, ...bindings);
+    const rows = cursor.toArray();
+    const cols = rows[0] !== undefined ? Object.keys(rows[0]) : [];
+    return makeCursor(rows, cols, rows.length, 0);
+  },
+  close(): void {},
+});
+
+const disabledSql = (): TestSqlStorage => ({
+  exec(): TestSqlCursor {
+    throw new Error("DurableObjectTest: SQLite storage is disabled (sql: false)");
+  },
+  close(): void {},
+});
+
+const cloneValue = <T>(value: T): T =>
+  typeof structuredClone === "function" ? structuredClone(value) : value;
+
+/** Build a deterministic `TestClock`-driven harness around a `DurableObject.make` class (or subclass). */
+const makeDurableObject = <T extends object>(
+  DOClass: new (ctx: any, env: any) => T,
+  options: DurableObjectTestOptions = {},
+): DurableObjectTest<T> => {
+  const env: Record<string, unknown> = { ...options.env, ...options.bindings };
+  const scope = Scope.makeUnsafe();
+  const clock = Effect.runSync(Effect.provideService(TestClock.make(), Scope.Scope, scope));
+  const ready = options.now === undefined ? Promise.resolve() : Effect.runPromise(clock.setTime(options.now));
+  const services = Context.make(Clock.Clock, clock as Clock.Clock) as Context.Context<never>;
+
+  const sql: TestSqlStorage = options.sql === false
+    ? disabledSql()
+    : options.sql === undefined || options.sql === true
+    ? createSqliteStorage()
+    : wrapCustomSql(options.sql);
+
+  const kv = new Map<string, unknown>();
+  if (options.storage !== undefined) {
+    for (const [k, v] of Object.entries(options.storage)) {
+      kv.set(k, cloneValue(v));
+    }
+  }
+
+  let scheduledAlarm: number | null = null;
+  const pending: Array<Promise<unknown>> = [];
+  let concurrencyChain: Promise<unknown> = ready;
+  let aborted = false;
+  let abortReason: string | undefined;
+  let autoResponse: unknown = undefined;
+  const sockets: Array<{ readonly ws: WebSocketLike; readonly tags: Array<string> }> = [];
+
+  const storage: TestDurableObjectStorage = {
+    sql,
+    get: (async (keyOrKeys: string | ReadonlyArray<string>) => {
+      if (Array.isArray(keyOrKeys)) {
+        const out = new Map<string, unknown>();
+        for (const k of keyOrKeys) {
+          if (kv.has(k)) out.set(k, cloneValue(kv.get(k)));
+        }
+        return out;
+      }
+      const key = keyOrKeys as string;
+      return kv.has(key) ? cloneValue(kv.get(key)) : undefined;
+    }) as TestDurableObjectStorage["get"],
+    put: (async (keyOrEntries: string | Record<string, unknown>, value?: unknown) => {
+      if (typeof keyOrEntries === "string") {
+        kv.set(keyOrEntries, cloneValue(value));
+      } else {
+        for (const [k, v] of Object.entries(keyOrEntries)) {
+          kv.set(k, cloneValue(v));
+        }
+      }
+    }) as TestDurableObjectStorage["put"],
+    delete: (async (keyOrKeys: string | ReadonlyArray<string>) => {
+      if (Array.isArray(keyOrKeys)) {
+        let deleted = 0;
+        for (const k of keyOrKeys) {
+          if (kv.delete(k)) deleted++;
+        }
+        return deleted;
+      }
+      return kv.delete(keyOrKeys as string);
+    }) as TestDurableObjectStorage["delete"],
+    list: async <V = unknown>(listOptions?: {
+      readonly start?: string;
+      readonly startAfter?: string;
+      readonly end?: string;
+      readonly prefix?: string;
+      readonly reverse?: boolean;
+      readonly limit?: number;
+    }): Promise<Map<string, V>> => {
+      let keys = [...kv.keys()].sort();
+      if (listOptions?.prefix !== undefined) {
+        keys = keys.filter((k) => k.startsWith(listOptions.prefix!));
+      }
+      if (listOptions?.start !== undefined) {
+        keys = keys.filter((k) => k >= listOptions.start!);
+      }
+      if (listOptions?.startAfter !== undefined) {
+        keys = keys.filter((k) => k > listOptions.startAfter!);
+      }
+      if (listOptions?.end !== undefined) {
+        keys = keys.filter((k) => k < listOptions.end!);
+      }
+      if (listOptions?.reverse) {
+        keys.reverse();
+      }
+      if (listOptions?.limit !== undefined) {
+        keys = keys.slice(0, Math.max(0, listOptions.limit));
+      }
+      const out = new Map<string, V>();
+      for (const k of keys) {
+        out.set(k, cloneValue(kv.get(k)) as V);
+      }
+      return out;
+    },
+    getAlarm: async () => scheduledAlarm,
+    setAlarm: async (scheduledTime: number | Date) => {
+      scheduledAlarm = typeof scheduledTime === "number" ? scheduledTime : scheduledTime.getTime();
+    },
+    deleteAlarm: async () => {
+      scheduledAlarm = null;
+    },
+    deleteAll: async () => {
+      kv.clear();
+      scheduledAlarm = null;
+    },
+  };
+
+  const idObj = typeof options.id === "string"
+    ? { toString: () => options.id as string, name: options.id }
+    : options.id ?? { toString: () => "test-do-id", name: "test-do-id" };
+
+  const drainWaitUntil = async (): Promise<void> => {
+    while (pending.length > 0) {
+      const batch = pending.splice(0);
+      await Promise.all(batch);
+    }
+  };
+
+  const state: TestDurableObjectState = {
+    id: idObj,
+    storage,
+    [ExtraContext]: services,
+    get aborted() {
+      return aborted;
+    },
+    get abortReason() {
+      return abortReason;
+    },
+    waitUntil(promise: Promise<unknown>): void {
+      pending.push(promise.catch(() => undefined));
+    },
+    blockConcurrencyWhile<R>(callback: () => Promise<R>): Promise<R> {
+      const next = concurrencyChain.then(() => callback());
+      concurrencyChain = next.catch(() => undefined);
+      return next;
+    },
+    abort(reason?: string): void {
+      aborted = true;
+      abortReason = reason;
+    },
+    acceptWebSocket(ws: WebSocketLike, tags?: Array<string>): void {
+      sockets.push({ ws, tags: tags ? [...tags] : [] });
+    },
+    getWebSockets(tag?: string): Array<WebSocketLike> {
+      if (tag === undefined) return sockets.map((s) => s.ws);
+      return sockets.filter((s) => s.tags.includes(tag)).map((s) => s.ws);
+    },
+    getTags(ws: WebSocketLike): Array<string> {
+      const entry = sockets.find((s) => s.ws === ws);
+      return entry ? [...entry.tags] : [];
+    },
+    setWebSocketAutoResponse(pair?: unknown): void {
+      autoResponse = pair;
+    },
+    getWebSocketAutoResponse(): unknown {
+      return autoResponse;
+    },
+    drainWaitUntil,
+  } as TestDurableObjectState;
+
+  const instance = new DOClass(state, env);
+
+  return {
+    instance,
+    state,
+    storage,
+    sql,
+    env,
+    clock,
+    fetch: async (input, init) => {
+      await ready;
+      const request = input instanceof Request
+        ? (init === undefined ? input : new Request(input, init))
+        : new Request(String(input), init);
+      const fn = (instance as { fetch?: (req: Request) => Promise<Response> }).fetch;
+      if (typeof fn !== "function") {
+        throw new Error("DurableObjectTest: instance has no fetch() method");
+      }
+      return fn.call(instance, request);
+    },
+    triggerAlarm: async (triggerOptions?: TriggerAlarmOptions): Promise<boolean> => {
+      await ready;
+      if (scheduledAlarm === null) return false;
+      const now = clock.currentTimeMillisUnsafe();
+      if (scheduledAlarm > now) {
+        if (triggerOptions?.onlyIfDue === true) return false;
+        await Effect.runPromise(clock.setTime(scheduledAlarm));
+      }
+      scheduledAlarm = null;
+      const fn = (instance as { alarm?: () => Promise<void> }).alarm;
+      if (typeof fn !== "function") {
+        throw new Error("DurableObjectTest: instance has no alarm() method");
+      }
+      await fn.call(instance);
+      return true;
+    },
+    adjust: async (duration) => {
+      await ready;
+      await Effect.runPromise(clock.adjust(duration));
+    },
+    drainWaitUntil,
+    dispose: () => {
+      sql.close();
+    },
+  };
+};
+
+/** Test harness for `DurableObject.make` classes (in-memory SQLite, KV, alarms, WebSockets, `TestClock`). */
+export const DurableObjectTest = {
+  make: makeDurableObject,
+  sqlite: createSqliteStorage,
 } as const;

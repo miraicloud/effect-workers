@@ -349,7 +349,7 @@ export interface HibernationHandlers<M, A, R> extends WebSocketAttachment<A> {
   ) => Effect.Effect<void, Schema.SchemaError, DurableObjectState>;
 }
 
-const handlers = <M, A = never, RM = never, RC = never, RE = never, RI = never>(
+const handlers = <M, A = unknown, RM = never, RC = never, RE = never, RI = never>(
   options: HibernationOptions<M, A, RM, RC, RE, RI>,
 ): HibernationHandlers<M, A, RM | RC | RE | RI> => {
   const { serialize, deserialize } = attachment(options.attachment);
@@ -694,7 +694,7 @@ export type DurableObjectInstance<P, I = never, O = never> = RpcInstanceMethods<
 
 /** Constructor returned by `DurableObject.make` (export it under the binding's `class_name`). */
 export interface DurableObjectClass<P, A, E, I = never, O = never> {
-  new (ctx: any, env: any): DurableObjectInstance<P, I, O>;
+  new (ctx?: any, env?: any): DurableObjectInstance<P, I, O>;
   /** The RPC declaration, for `DurableObject.stub(namespace, Class.rpc, name)`. */
   readonly rpc: RpcSchemas<P, A, E>;
   /** The built isolate. */
@@ -783,7 +783,7 @@ export function make<
       if (!checked.ok) return Promise.resolve(Exit.die(checked.error));
     }
     let base: Context.Context<any> = runtime.context;
-    const fromCtx = (state as { readonly [ExtraContext]?: Context.Context<never> })[ExtraContext];
+    const fromCtx = (state as { readonly [ExtraContext]?: Context.Context<never> } | undefined)?.[ExtraContext];
     if (fromCtx !== undefined) base = Context.merge(base, fromCtx);
     base = base.pipe(
       Context.add(EnvTag, rawEnv as Record<string, unknown>),
@@ -835,33 +835,51 @@ export function make<
     static readonly rpc = options.rpc ?? {};
     static readonly runtime = runtime;
 
-    constructor(ctx: any, env: any) {
-      super(ctx, env);
-      const state = ctx as DurableObjectStateLike;
+    constructor(ctx?: any, env?: any) {
+      const state = (ctx ?? {}) as DurableObjectStateLike;
+      const rawEnv = (typeof env === "object" && env !== null ? env : {}) as object;
+      super(state, rawEnv);
       const auto = hibernation?.options.autoResponse;
-      if (auto !== undefined && typeof state.setWebSocketAutoResponse === "function") {
+      if (auto !== undefined && typeof state?.setWebSocketAutoResponse === "function") {
         const Pair = (globalThis as { readonly WebSocketRequestResponsePair?: new (request: string, response: string) => unknown })
           .WebSocketRequestResponsePair;
         state.setWebSocketAutoResponse(Pair === undefined ? { request: auto.request, response: auto.response } : new Pair(auto.request, auto.response));
       }
-      const rawEnv = (typeof env === "object" && env !== null ? env : {}) as object;
       if (options.object === undefined) {
         ready.set(this, Promise.resolve(Exit.succeed(Context.make(DurableObjectState, state) as Context.Context<never>)));
         return;
       }
       let failure: Exit.Exit<never, unknown> | undefined;
-      const blocked = state.blockConcurrencyWhile(async () => {
+      const initObject = async (): Promise<Context.Context<never>> => {
         const exit = await buildObject(state, rawEnv);
         if (Exit.isSuccess(exit)) return exit.value;
         failure = exit as Exit.Exit<never, unknown>;
         // Throwing resets the object in workerd, so the next request gets a fresh build.
         throw Cause.squash(exit.cause);
-      });
+      };
+      let blocked: Promise<Context.Context<never>>;
+      try {
+        blocked = typeof state?.blockConcurrencyWhile === "function"
+          ? state.blockConcurrencyWhile(initObject)
+          : initObject();
+      } catch (error) {
+        blocked = Promise.reject(error);
+      }
       ready.set(
         this,
         blocked.then(
           (context) => Exit.succeed(context),
-          (error) => failure ?? Exit.die(error),
+          (error) => {
+            const exit: Exit.Exit<never, unknown> = failure ?? Exit.die(error);
+            if (Exit.isFailure(exit)) {
+              console.error({
+                level: "ERROR",
+                message: `Durable Object "${name}" object scope initialization failed`,
+                cause: Cause.pretty(exit.cause),
+              });
+            }
+            return exit;
+          },
         ),
       );
     }
