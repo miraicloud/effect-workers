@@ -95,10 +95,19 @@ export interface DurableObjectStateLike {
 }
 
 /** Minimal `DurableObjectNamespace` shape. */
-export interface DurableObjectNamespaceLike {
+export interface DurableObjectNamespaceLike<TStub = unknown> {
   idFromName(name: string): unknown;
-  get(id: any): unknown;
-  getByName?(name: string): unknown;
+  get(id: any, options?: { readonly locationHint?: any }): TStub;
+  getByName?(name: string): TStub;
+  jurisdiction?(name: string): DurableObjectNamespaceLike<TStub>;
+}
+
+/** Routing options for `DurableObject.namedStub` and `DurableObject.stub`. */
+export interface DurableObjectStubOptions {
+  /** Optional Cloudflare location hint (e.g. `"wnam"`, `"weur"`, `"apac"`). */
+  readonly locationHint?: string | undefined;
+  /** Optional Cloudflare hard jurisdiction (e.g. `"eu"`, `"fedramp"`). Calls `ns.jurisdiction(jurisdiction)` before `idFromName` + `get`. */
+  readonly jurisdiction?: string | undefined;
 }
 
 // -----------------------------------------------------------------------------
@@ -246,12 +255,25 @@ export function stub<P, A, E>(
   namespace: DurableObjectNamespaceLike,
   rpc: RpcSchemas<P, A, E>,
   name: string,
+  options?: DurableObjectStubOptions,
 ): RpcClient<P, A, E>;
-export function stub(target: object, rpc: object, name?: string): RpcClient<any, any, any> {
+export function stub(
+  target: object,
+  rpc: object,
+  name?: string,
+  options?: DurableObjectStubOptions,
+): RpcClient<any, any, any> {
   let remote = target as Record<string, unknown>;
   if (name !== undefined) {
     const ns = target as DurableObjectNamespaceLike;
-    remote = (typeof ns.getByName === "function" ? ns.getByName(name) : ns.get(ns.idFromName(name))) as Record<string, unknown>;
+    const scoped = resolveJurisdiction(ns, options?.jurisdiction);
+    if (options?.locationHint !== undefined) {
+      remote = scoped.get(scoped.idFromName(name), { locationHint: options.locationHint }) as Record<string, unknown>;
+    } else if (typeof scoped.getByName === "function") {
+      remote = scoped.getByName(name) as Record<string, unknown>;
+    } else {
+      remote = scoped.get(scoped.idFromName(name)) as Record<string, unknown>;
+    }
   }
   const client: Record<string, (payload?: unknown) => Effect.Effect<unknown, unknown>> = {};
   for (const [method, schemas] of Object.entries(rpc as Record<string, RpcMethodSchemas>)) {
@@ -971,19 +993,36 @@ export function make<
   return DurableObjectImpl as unknown as DurableObjectClass<P, A, E, I, O>;
 }
 
-/** Structural `DurableObjectNamespace` supporting `idFromName` + `get`. */
+const resolveJurisdiction = <T extends { jurisdiction?(name: string): T }>(
+  namespace: T,
+  jurisdiction: string | undefined,
+): T => {
+  if (jurisdiction === undefined) return namespace;
+  if (typeof namespace.jurisdiction !== "function") {
+    throw new TypeError(`DurableObject: namespace does not support jurisdiction("${jurisdiction}")`);
+  }
+  return namespace.jurisdiction(jurisdiction);
+};
+
+/** Structural `DurableObjectNamespace` supporting `idFromName`, `get`, and optional `jurisdiction`. */
 export interface NamedDurableObjectNamespace<Stub, Id = unknown> {
   idFromName(name: string): Id;
   get(id: Id, options?: { readonly locationHint?: any }): Stub;
+  jurisdiction?(name: string): NamedDurableObjectNamespace<Stub, Id>;
 }
 
-/** Resolve a named Durable Object stub (`namespace.get(namespace.idFromName(name), options)`). */
+/** Resolve a named Durable Object stub (`ns.jurisdiction?(...).get(idFromName(name), { locationHint })`). */
 export const namedStub = <Stub, Id = unknown>(
   namespace: NamedDurableObjectNamespace<Stub, Id>,
   name: string,
-  options?: { readonly locationHint?: string },
-): Stub =>
-  options !== undefined ? namespace.get(namespace.idFromName(name), options) : namespace.get(namespace.idFromName(name));
+  options?: DurableObjectStubOptions,
+): Stub => {
+  const scoped = resolveJurisdiction(namespace, options?.jurisdiction);
+  const id = scoped.idFromName(name);
+  return options?.locationHint !== undefined
+    ? scoped.get(id, { locationHint: options.locationHint })
+    : scoped.get(id);
+};
 
 /** Durable Objects: `DurableObject.make` builds the class, `DurableObject.stub` calls it. */
 export const DurableObject = {

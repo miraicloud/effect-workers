@@ -63,6 +63,12 @@ export {
   type WorkerServices,
 } from "./runtime/worker.ts";
 export { type FetchFunction, type FetchHandler } from "./runtime/protocol.ts";
+export {
+  ServiceBinding,
+  ServiceBindingError,
+  type ServiceBindingFetchOptions,
+  type ServiceFetcherLike,
+} from "./runtime/service-binding.ts";
 
 /** Build a Worker (`Worker.make`) and declare its env (`Worker.env`). */
 export const Worker = {

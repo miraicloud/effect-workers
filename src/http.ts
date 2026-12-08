@@ -1132,7 +1132,16 @@ export const frameToBytes = (data: unknown): Uint8Array | undefined => {
 };
 
 import { CacheControl, fromBase64Url, toBase64Url } from "./cache/workers.ts";
-export { CacheControl };
+import {
+  ServiceBinding,
+  ServiceBindingError,
+  type ServiceBindingFetchOptions,
+  type ServiceFetcherLike,
+} from "./runtime/service-binding.ts";
+export { CacheControl, ServiceBinding, ServiceBindingError, type ServiceBindingFetchOptions, type ServiceFetcherLike };
+
+/** Alias for `ServiceBinding.fetch` — forward an HTTP request to a Cloudflare Service Binding. */
+export const forward = ServiceBinding.fetch;
 
 /** Effect HTTP for `workerd`. */
 export const Http = {
@@ -1159,6 +1168,7 @@ export const Http = {
   verifySecret,
   signHmacPayload,
   verifyHmacPayload,
+  forward,
   isWebSocketUpgrade,
   upgradeWebSocket,
   frameToBytes,
