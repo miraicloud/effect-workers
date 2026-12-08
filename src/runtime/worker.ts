@@ -46,6 +46,8 @@ export interface WorkerBaseOptions<I = never> extends RuntimeOptions {
   readonly env?: WorkerEnv<any> | undefined;
   /** `Cache.resource` declarations served by `app.Cached`. */
   readonly caches?: ReadonlyArray<CacheResourceLike<I | WorkerServices>> | undefined;
+  /** Custom `Cached` entrypoint handler (e.g. binary R2 block cache via `WorkersCache.makeHandler`) invoked when no `Cache.resource` matches. */
+  readonly cached?: FetchHandler<I | WorkerServices> | undefined;
   /** HTTP handler: `Http.serve(...)`, `Http.handler(...)` or `(request) => Effect<Response>`. */
   readonly fetch?: FetchHandler<I | WorkerServices> | undefined;
   /** Queue consumer: `Queue.consumer(...)` / `Queue.batchConsumer(...)` or a plain function. */
@@ -123,6 +125,12 @@ export function make<I = never, IE = never>(options: WorkerOptions<I, IE>): Work
     ? options.fetch[FetchCompileId](runtime.context)
     : options.fetch;
 
+  const cachedFn: FetchFunction<any> | undefined = options.cached === undefined
+    ? undefined
+    : isCompilableFetch(options.cached)
+    ? options.cached[FetchCompileId](runtime.context)
+    : options.cached;
+
   const fetch = async (request: Request, env: unknown, ctx: ExecutionContextLike): Promise<Response> => {
     if (fetchFn === undefined) return noStore(404, "Not Found");
     const exit = await runInvocation(runtime, { kind: "fetch", env, ctx, request }, fetchFn(request));
@@ -140,22 +148,33 @@ export function make<I = never, IE = never>(options: WorkerOptions<I, IE>): Work
   };
 
   const serveCached = async (env: unknown, ctx: ExecutionContextLike, request: Request): Promise<Response> => {
-    if (request.method !== "GET") return noStore(405, "Method Not Allowed");
     const segments = new URL(request.url).pathname.split("/");
     // ["", "c", version, name, ...key]
-    if (segments.length < 5 || segments[1] !== "c") return noStore(404, "Not Found");
-    const hooks = resources.get(`${segments[2]}/${segments[3]}`);
-    if (hooks === undefined) return noStore(404, "Not Found");
-    let key: string;
-    try {
-      key = decodeURIComponent(segments.slice(4).join("/"));
-    } catch {
-      return noStore(400, "Bad Request");
+    if (segments.length >= 5 && segments[1] === "c") {
+      const hooks = resources.get(`${segments[2]}/${segments[3]}`);
+      if (hooks !== undefined) {
+        if (request.method !== "GET") return noStore(405, "Method Not Allowed");
+        let key: string;
+        try {
+          key = decodeURIComponent(segments.slice(4).join("/"));
+        } catch {
+          return noStore(400, "Bad Request");
+        }
+        const exit = await runInvocation(runtime, { kind: "cache", env, ctx, request }, hooks.serve(key, request));
+        if (Exit.isSuccess(exit)) return exit.value;
+        logUnhandled(exit.cause, "cache");
+        return noStore(500, "Internal Server Error");
+      }
     }
-    const exit = await runInvocation(runtime, { kind: "cache", env, ctx, request }, hooks.serve(key, request));
-    if (Exit.isSuccess(exit)) return exit.value;
-    logUnhandled(exit.cause, "cache");
-    return noStore(500, "Internal Server Error");
+    if (cachedFn !== undefined) {
+      const exit = await runInvocation(runtime, { kind: "cache", env, ctx, request }, cachedFn(request));
+      if (Exit.isSuccess(exit)) return exit.value;
+      if (Cause.hasInterruptsOnly(exit.cause) || request.signal?.aborted) return new Response(null, { status: 499 });
+      logUnhandled(exit.cause, "cache");
+      return noStore(500, "Internal Server Error");
+    }
+    if (request.method !== "GET") return noStore(405, "Method Not Allowed");
+    return noStore(404, "Not Found");
   };
 
   class Cached extends WorkerEntrypoint {

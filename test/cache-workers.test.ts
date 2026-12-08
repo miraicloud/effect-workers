@@ -359,4 +359,27 @@ describe("WorkersCache (Cloudflare Tiered Workers Cache L2)", () => {
     expect(primaryCalls).toBe(0);
     expect(bypassCalls).toBe(1);
   });
+
+  test("makeHandler preserveResponseHeaders keeps explicitly opted-in headers like server-timing", async () => {
+    const handler = WorkersCache.makeHandler({
+      version: "v2",
+      preserveResponseHeaders: ["server-timing"],
+      resolve: () =>
+        new Response("payload", {
+          status: 200,
+          headers: {
+            "cache-control": "public, max-age=60",
+            "server-timing": "r2-block;dur=7",
+            "set-cookie": "drop=1",
+            vary: "Origin",
+          },
+        }),
+    });
+
+    const res = await handler(new Request("https://cache.internal/c/v2/manifest"));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("server-timing")).toBe("r2-block;dur=7");
+    expect(res.headers.get("set-cookie")).toBeNull();
+    expect(res.headers.get("vary")).toBeNull();
+  });
 });

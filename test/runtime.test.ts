@@ -372,6 +372,37 @@ describe("other handlers", () => {
     expect((await cached.fetch(new Request("https://c/c/v1/nope/k"))).status).toBe(404);
     expect((await cached.fetch(new Request("https://c/c/v1/nope/k", { method: "POST" }))).status).toBe(405);
   });
+
+  test("Worker.make({ cached }) serves custom Cached routes with stamped Env and JSG-style this-binding", async () => {
+    const TestEnv = Worker.env<{
+      readonly BUCKET: { get(key: string): Promise<string> };
+      readonly FROZEN: { readonly fn: () => string };
+    }>();
+    class FakeHostBucket {
+      #secret = "r2-ok";
+      async get(key: string): Promise<string> {
+        return `${this.#secret}:${key}`;
+      }
+    }
+    const frozenTarget = {};
+    Object.defineProperty(frozenTarget, "fn", { value: () => "frozen-ok", configurable: false, writable: false });
+    const rawEnv: Record<string, unknown> = { BUCKET: new FakeHostBucket() };
+    Object.defineProperty(rawEnv, "FROZEN", { value: frozenTarget, configurable: false, writable: false });
+
+    const app = Worker.make({
+      env: TestEnv,
+      cached: (req) =>
+        Effect.gen(function* () {
+          const env = yield* TestEnv;
+          const got = yield* Effect.promise(() => env.BUCKET.get(new URL(req.url).pathname));
+          return new Response(`${got}|${env.FROZEN.fn()}`);
+        }),
+    });
+    const cached = new app.Cached(new TestExecutionContext(), rawEnv);
+    const res = await cached.fetch(new Request("https://c/c/v2/manifest"));
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("r2-ok:/c/v2/manifest|frozen-ok");
+  });
 });
 
 describe("RpcExit", () => {

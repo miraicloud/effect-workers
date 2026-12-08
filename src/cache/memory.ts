@@ -76,12 +76,14 @@ export interface MemoryCacheOptions<K = string, V = unknown> {
   readonly coalesce?: CoalesceMode;
 }
 
-/** Per-entry override options for `set`. */
+/** Per-entry override options for `set` / `setSync`. */
 export interface MemoryCacheSetOptions {
   /** Override TTL for this entry (defaults to cache `ttl`, or `notFoundTtl` for negative values). */
   readonly ttl?: Duration.Input;
   /** Override SWR grace window for this entry (defaults to cache `swr`). */
   readonly swr?: Duration.Input;
+  /** Explicit precomputed byte weight for this entry (defaults to `sizeOf(value, key)`). */
+  readonly bytes?: number;
 }
 
 /** Per-call options for `getOrLoad`. */
@@ -158,8 +160,26 @@ export interface MemoryCacheService<K = string, V = unknown> {
 /**
  * Pure isolate-scoped backing store allocated at module scope and shared across warm requests.
  * Implements `MemoryCacheService<K, V>` directly and can also be provided via `MemoryCache.layer(store)`.
+ *
+ * Also exposes zero-overhead synchronous `*Sync` methods for hot-path lookups (e.g. tight
+ * Parquet/BCS loops) without Effect fiber allocation overhead, preserving all SIEVE, byte-budget,
+ * TTL/SWR, and pure-data invariants.
  */
 export interface MemoryCacheStore<K = string, V = unknown> extends MemoryCacheService<K, V> {
+  /** Synchronous lookup (`Date.now()` clock); marks SIEVE `visited` and updates hit/miss stats. */
+  readonly getSync: (key: K) => V | undefined;
+  /** Synchronous read without touching SIEVE `visited` state or hit/miss stats. */
+  readonly peekSync: (key: K) => V | undefined;
+  /** Synchronous existence check without touching SIEVE `visited` state or stats. */
+  readonly hasSync: (key: K) => boolean;
+  /** Synchronous store (`Date.now()` clock); enforces pure-data invariant and byte budget. */
+  readonly setSync: (key: K, value: V, options?: MemoryCacheSetOptions) => boolean;
+  /** Synchronous delete; returns `true` if the key was present. */
+  readonly deleteSync: (key: K) => boolean;
+  /** Synchronous clear of all entries. */
+  readonly clearSync: () => void;
+  /** Synchronously rebalance `maxBytes`, immediately evicting via SIEVE if shrunk. */
+  readonly setMaxBytesSync: (maxBytes: number) => void;
   /** Synchronous stats snapshot (handy for `/healthz` or diagnostics outside Effect). */
   readonly statsSync: () => MemoryCacheStats;
 }
@@ -269,14 +289,13 @@ const makeStore = <K = string, V = unknown>(options: MemoryCacheOptions<K, V>): 
   if (options.maxEntries !== undefined && (!Number.isInteger(options.maxEntries) || options.maxEntries <= 0)) {
     throw new RangeError(`MemoryCache("${name}"): maxEntries must be an integer > 0`);
   }
-  const initialMaxEntryBytes = options.maxEntryBytes ?? options.maxBytes;
-  if (!Number.isFinite(initialMaxEntryBytes) || initialMaxEntryBytes <= 0) {
+  const explicitMaxEntryBytes = options.maxEntryBytes;
+  if (explicitMaxEntryBytes !== undefined && (!Number.isFinite(explicitMaxEntryBytes) || explicitMaxEntryBytes <= 0)) {
     throw new RangeError(`MemoryCache("${name}"): maxEntryBytes must be a finite number > 0`);
   }
 
   let maxBytes = options.maxBytes;
   const maxEntries = options.maxEntries;
-  const maxEntryBytes = initialMaxEntryBytes;
   const sizeOf = options.sizeOf;
   const defaultTtlMs = toMillisOptional(options.ttl);
   const defaultSwrMs = toMillisOptional(options.swr) ?? 0;
@@ -376,14 +395,16 @@ const makeStore = <K = string, V = unknown>(options: MemoryCacheOptions<K, V>): 
     ttlOverride?: Duration.Input,
     swrOverride?: Duration.Input,
     notFoundTtlOverride?: Duration.Input,
+    bytesOverride?: number,
   ): boolean => {
     assertPureData(value, name);
 
-    const rawBytes = sizeOf(value, key);
+    const rawBytes = bytesOverride !== undefined ? bytesOverride : sizeOf(value, key);
     const itemBytes = Number.isFinite(rawBytes) ? Math.max(0, Math.ceil(rawBytes)) : Number.POSITIVE_INFINITY;
     const existing = map.get(key);
+    const entryLimit = explicitMaxEntryBytes ?? maxBytes;
 
-    if (itemBytes > maxEntryBytes || itemBytes > maxBytes) {
+    if (itemBytes > entryLimit || itemBytes > maxBytes) {
       oversizeSkips++;
       if (existing !== undefined) {
         removeNode(existing);
@@ -501,37 +522,59 @@ const makeStore = <K = string, V = unknown>(options: MemoryCacheOptions<K, V>): 
 
   const set = (key: K, value: V, setOpts?: MemoryCacheSetOptions): Effect.Effect<boolean> =>
     Effect.flatMap(Clock.currentTimeMillis, (now) =>
-      Effect.sync(() => setAt(key, value, now, setOpts?.ttl, setOpts?.swr)),
+      Effect.sync(() => setAt(key, value, now, setOpts?.ttl, setOpts?.swr, undefined, setOpts?.bytes)),
     );
 
-  const del = (key: K): Effect.Effect<boolean> =>
-    Effect.sync(() => {
-      const node = map.get(key);
-      if (node === undefined) return false;
-      removeNode(node);
-      return true;
-    });
+  const deleteSync = (key: K): boolean => {
+    const node = map.get(key);
+    if (node === undefined) return false;
+    removeNode(node);
+    return true;
+  };
 
-  const clear = (): Effect.Effect<void> =>
-    Effect.sync(() => {
-      map.clear();
-      head = null;
-      tail = null;
-      hand = null;
-      usedBytes = 0;
-    });
+  const del = (key: K): Effect.Effect<boolean> => Effect.sync(() => deleteSync(key));
 
-  const setMaxBytes = (newMaxBytes: number): Effect.Effect<void> =>
-    Effect.sync(() => {
-      if (!Number.isFinite(newMaxBytes) || newMaxBytes <= 0) {
-        throw new RangeError(`MemoryCache("${name}"): maxBytes must be a finite number > 0`);
-      }
-      if (newMaxBytes === maxBytes) return;
-      maxBytes = newMaxBytes;
-      while (usedBytes > maxBytes && map.size > 0) {
-        if (!evictOne(null)) break;
-      }
-    });
+  const clearSync = (): void => {
+    map.clear();
+    head = null;
+    tail = null;
+    hand = null;
+    usedBytes = 0;
+  };
+
+  const clear = (): Effect.Effect<void> => Effect.sync(clearSync);
+
+  const setMaxBytesSync = (newMaxBytes: number): void => {
+    if (!Number.isFinite(newMaxBytes) || newMaxBytes <= 0) {
+      throw new RangeError(`MemoryCache("${name}"): maxBytes must be a finite number > 0`);
+    }
+    if (newMaxBytes === maxBytes) return;
+    maxBytes = newMaxBytes;
+    while (usedBytes > maxBytes && map.size > 0) {
+      if (!evictOne(null)) break;
+    }
+  };
+
+  const setMaxBytes = (newMaxBytes: number): Effect.Effect<void> => Effect.sync(() => setMaxBytesSync(newMaxBytes));
+
+  const getSync = (key: K): V | undefined => {
+    const entry = getWithMetaAt(key, Date.now());
+    return Option.isSome(entry) ? entry.value.value : undefined;
+  };
+
+  const peekSync = (key: K): V | undefined => {
+    const node = map.get(key);
+    if (node === undefined || Date.now() >= node.staleUntil) return undefined;
+    return node.value;
+  };
+
+  const hasSync = (key: K): boolean => {
+    const node = map.get(key);
+    return node !== undefined && Date.now() < node.staleUntil;
+  };
+
+  const setSync = (key: K, value: V, setOpts?: MemoryCacheSetOptions): boolean =>
+    setAt(key, value, Date.now(), setOpts?.ttl, setOpts?.swr, undefined, setOpts?.bytes);
 
   const loadAndStore = <E, R>(
     key: K,
@@ -612,6 +655,13 @@ const makeStore = <K = string, V = unknown>(options: MemoryCacheOptions<K, V>): 
     getOrLoad,
     setMaxBytes,
     stats: () => Effect.sync(statsSync),
+    getSync,
+    peekSync,
+    hasSync,
+    setSync,
+    deleteSync,
+    clearSync,
+    setMaxBytesSync,
     statsSync,
   };
 };

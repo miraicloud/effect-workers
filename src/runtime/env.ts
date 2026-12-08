@@ -111,9 +111,10 @@ const stamp = (binding: string, target: object, builtFor: number): object =>
     get(t, p) {
       assertSameInvocation(binding, builtFor);
       const value = Reflect.get(t, p);
-      return typeof value === "function"
-        ? (...args: Array<unknown>) => (assertSameInvocation(binding, builtFor), Reflect.apply(value, t, args))
-        : value;
+      if (typeof value !== "function") return value;
+      const desc = Reflect.getOwnPropertyDescriptor(t, p);
+      if (desc !== undefined && !desc.configurable && !desc.writable) return value;
+      return (...args: Array<unknown>) => (assertSameInvocation(binding, builtFor), Reflect.apply(value, t, args));
     },
     apply(t, self, args) {
       assertSameInvocation(binding, builtFor);
@@ -129,6 +130,8 @@ export const stampEnv = (rawEnv: object, invocationId: number): Record<string, u
       if (typeof key !== "string") return Reflect.get(target, key);
       const value = Reflect.get(target, key);
       if (value === null || (typeof value !== "object" && typeof value !== "function")) return value;
+      const desc = Reflect.getOwnPropertyDescriptor(target, key);
+      if (desc !== undefined && !desc.configurable && !desc.writable) return value;
       let wrapped = stamped.get(key);
       if (wrapped === undefined) {
         wrapped = stamp(key, value, invocationId);

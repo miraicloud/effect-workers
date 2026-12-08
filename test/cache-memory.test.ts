@@ -454,4 +454,36 @@ describe("MemoryCache (SIEVE L1)", () => {
       }),
     );
   });
+
+  test("setMaxBytes growth updates implicit maxEntryBytes and sync methods preserve SIEVE + pure-data invariants", () => {
+    const store = MemoryCache.isolate<string, Uint8Array>({
+      name: "grow-sync",
+      maxBytes: 100,
+      sizeOf: SizeOf.bytes,
+    });
+
+    // Initially rejects 150-byte entry
+    expect(store.setSync("big", new Uint8Array(150))).toBe(false);
+    expect(store.hasSync("big")).toBe(false);
+
+    // Growing maxBytes when maxEntryBytes was omitted admits entries up to new maxBytes
+    store.setMaxBytesSync(200);
+    expect(store.setSync("big", new Uint8Array(150))).toBe(true);
+    expect(store.getSync("big")?.byteLength).toBe(150);
+    expect(store.peekSync("big")?.byteLength).toBe(150);
+    expect(store.statsSync().bytes).toBe(150);
+
+    // Explicit precomputed bytes override
+    expect(store.setSync("weighted", new Uint8Array(10), { bytes: 40 })).toBe(true);
+    expect(store.statsSync().bytes).toBe(190);
+    expect(store.deleteSync("weighted")).toBe(true);
+    expect(store.statsSync().bytes).toBe(150);
+
+    // Pure-data invariant still enforced on setSync
+    expect(() => store.setSync("bad", Promise.resolve(new Uint8Array(1)) as unknown as Uint8Array)).toThrow(TypeError);
+
+    store.clearSync();
+    expect(store.statsSync().entries).toBe(0);
+    expect(store.statsSync().bytes).toBe(0);
+  });
 });

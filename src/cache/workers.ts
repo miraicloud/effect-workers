@@ -201,6 +201,8 @@ export interface WorkersHandlerOptions<Env = unknown> {
   ) => boolean | Promise<boolean>;
   /** Additional response header names to strip (case-insensitive) alongside the built-in defaults. */
   readonly stripResponseHeaders?: ReadonlyArray<string>;
+  /** Response header names to preserve even if present in `DEFAULT_STRIP_RESPONSE_HEADERS` (e.g. `["server-timing"]`). */
+  readonly preserveResponseHeaders?: ReadonlyArray<string>;
   /** Default `Cache-Control` policy applied to cacheable `200` responses without an explicit policy. */
   readonly defaultPolicy?: WorkersCachePolicy;
   /** Internal header name carrying base64url POST body. Default `"x-cf-cache-body"`. */
@@ -417,6 +419,9 @@ const makeHandler = <Env = unknown>(
     ...DEFAULT_STRIP_RESPONSE_HEADERS,
     ...(options.stripResponseHeaders ?? []).map((h) => h.toLowerCase()),
   ]);
+  for (const keep of options.preserveResponseHeaders ?? []) {
+    stripSet.delete(keep.toLowerCase());
+  }
   const prefix = `/c/${encodeURIComponent(version)}`;
 
   return async (request: Request, env?: Env): Promise<Response> => {

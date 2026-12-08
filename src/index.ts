@@ -15,6 +15,8 @@ export {
   type InvocationInput,
   type InvocationServices,
   type IsolateRuntime,
+  runInvocation,
+  runInvocationOrThrow,
   type RuntimeOptions,
 } from "./runtime/engine.ts";
 export { BudgetExceeded, CrossRequestIoError, EnvValidationError, IsolateLayerAsyncError } from "./runtime/errors.ts";
