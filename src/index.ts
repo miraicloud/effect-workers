@@ -1,5 +1,5 @@
 // Copyright (c) Studio Mirai, LLC
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 
 /**
  * `@miraicloud/effect-workers`: Effect v4 on Cloudflare Workers.

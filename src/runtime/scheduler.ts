@@ -1,5 +1,5 @@
 // Copyright (c) Studio Mirai, LLC
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 
 /**
  * The one scheduler every fiber in the isolate runs on.

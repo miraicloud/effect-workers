@@ -1,5 +1,5 @@
 // Copyright (c) Studio Mirai, LLC
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 
 import { describe, expect, test } from "bun:test";
 import { Data, Effect, Fiber, Logger, Option, Schedule, Schema } from "effect";

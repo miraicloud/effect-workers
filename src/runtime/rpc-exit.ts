@@ -1,5 +1,5 @@
 // Copyright (c) Studio Mirai, LLC
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 
 /**
  * `RpcExit`: a structured-clone-safe envelope for an Effect `Exit` crossing Workers RPC

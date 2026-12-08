@@ -1,18 +1,20 @@
 {
   "name": "@miraicloud/effect-workers",
   "version": "0.1.0",
-  "description": "Effect v4 for Cloudflare Workers: a synchronous isolate scope and fresh invocation scope, cross-request I/O guards, Effect HTTP on workerd, pull-through two-tier caching, queues, Durable Objects, RPC entrypoints and Workflows.",
+  "description": "An opinionated Effect v4 framework for Cloudflare Workers: Isolate/Object/Request scopes, cross-request I/O guards, HTTP, two-tier caching (SIEVE + Tiered Workers Cache), Queues, Durable Objects, RPC, and Workflows.",
   "keywords": [
     "effect",
     "cloudflare-workers",
     "workerd",
-    "durable-objects",
-    "queues",
-    "workflows",
+    "typescript",
+    "cache",
     "tiered-cache",
     "workers-cache",
     "sieve",
-    "typescript"
+    "durable-objects",
+    "queues",
+    "workflows",
+    "rpc"
   ],
   "homepage": "https://github.com/miraicloud/effect-workers#readme",
   "bugs": {
@@ -22,7 +24,7 @@
     "type": "git",
     "url": "git+https://github.com/miraicloud/effect-workers.git"
   },
-  "license": "Apache-2.0",
+  "license": "MIT",
   "author": "Studio Mirai, LLC",
   "type": "module",
   "sideEffects": false,

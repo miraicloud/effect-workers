@@ -1,5 +1,5 @@
 // Copyright (c) Studio Mirai, LLC
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 
 /**
  * `Worker.env<Env>(vars?)`: the Worker's bindings, typed by `wrangler types`, as an Effect service.

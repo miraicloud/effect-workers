@@ -1,5 +1,5 @@
 // Copyright (c) Studio Mirai, LLC
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Config, Context, Effect, Exit, Layer, Option, Redacted, Schema, Scope } from "effect";
