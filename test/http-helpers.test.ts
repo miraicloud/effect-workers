@@ -4,6 +4,8 @@
 import { describe, expect, test } from "bun:test";
 import { Context, Effect, Layer } from "effect";
 import { ServerTiming, WaitUntil, Worker } from "../src/index.ts";
+import { CacheControl, WorkersCache } from "../src/cache.ts";
+import { DurableObject } from "../src/durable-object.ts";
 import { Http } from "../src/http.ts";
 import { TestExecutionContext, WorkerTest } from "../src/testing.ts";
 
@@ -166,5 +168,54 @@ describe("WaitUntil.toCallback & Worker.Entrypoint", () => {
 
     await instance.scheduled!({ cron: "*/2 * * * *", scheduledTime: Date.now() });
     expect(cronSeen).toEqual(["*/2 * * * *"]);
+  });
+});
+
+describe("Round 3 helpers: WorkersCache onError, CacheControl presets, DurableObject.namedStub", () => {
+  test("CacheControl presets format immutable, noStore, and public TTL headers", () => {
+    expect(CacheControl.immutable).toBe("public, max-age=31536000, immutable");
+    expect(CacheControl.noStore).toBe("no-store");
+    expect(CacheControl.public(60)).toBe("public, max-age=60");
+    expect(CacheControl.public("1 day", { immutable: true })).toBe("public, max-age=86400, immutable");
+    expect(CacheControl.public(30, { sMaxAge: 60, staleWhileRevalidate: 120 })).toBe(
+      "public, max-age=30, s-maxage=60, stale-while-revalidate=120",
+    );
+  });
+
+  test("WorkersCache.makeHandler onError maps origin exceptions and enforces no-store", async () => {
+    const handler = WorkersCache.makeHandler({
+      version: "v1",
+      resolve: async () => {
+        throw new Error("R2 down");
+      },
+      onError: (err) =>
+        new Response(err instanceof Error ? err.message : String(err), {
+          status: 503,
+          headers: { "cache-control": "public, max-age=3600" },
+        }),
+    });
+
+    const res = await handler(new Request("https://cache.internal/c/v1/pkg/0x2"));
+    expect(res.status).toBe(503);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(await res.text()).toBe("R2 down");
+  });
+
+  test("DurableObject.namedStub resolves idFromName + get with optional locationHint", () => {
+    const seen: Array<{ id: string; opts?: unknown }> = [];
+    const ns = {
+      idFromName: (name: string) => `id:${name}`,
+      get: (id: string, opts?: { readonly locationHint?: string }) => {
+        seen.push({ id, opts });
+        return { stubId: id };
+      },
+    };
+
+    expect(DurableObject.namedStub(ns, "mainnet")).toEqual({ stubId: "id:mainnet" });
+    expect(DurableObject.namedStub(ns, "mainnet", { locationHint: "wnam" })).toEqual({ stubId: "id:mainnet" });
+    expect(seen).toEqual([
+      { id: "id:mainnet", opts: undefined },
+      { id: "id:mainnet", opts: { locationHint: "wnam" } },
+    ]);
   });
 });

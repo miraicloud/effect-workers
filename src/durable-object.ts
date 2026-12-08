@@ -892,8 +892,23 @@ export function make<
   return DurableObjectImpl as unknown as DurableObjectClass<P, A, E>;
 }
 
+/** Structural `DurableObjectNamespace` supporting `idFromName` + `get`. */
+export interface NamedDurableObjectNamespace<Stub, Id = unknown> {
+  idFromName(name: string): Id;
+  get(id: Id, options?: { readonly locationHint?: any }): Stub;
+}
+
+/** Resolve a named Durable Object stub (`namespace.get(namespace.idFromName(name), options)`). */
+export const namedStub = <Stub, Id = unknown>(
+  namespace: NamedDurableObjectNamespace<Stub, Id>,
+  name: string,
+  options?: { readonly locationHint?: string },
+): Stub =>
+  options !== undefined ? namespace.get(namespace.idFromName(name), options) : namespace.get(namespace.idFromName(name));
+
 /** Durable Objects: `DurableObject.make` builds the class, `DurableObject.stub` calls it. */
 export const DurableObject = {
   make,
   stub,
+  namedStub,
 } as const;

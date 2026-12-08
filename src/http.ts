@@ -662,6 +662,9 @@ export const methodNotAllowed = (
 export const headOf = (response: Response): Response =>
   new Response(null, { status: response.status, headers: response.headers });
 
+import { CacheControl } from "./cache/workers.ts";
+export { CacheControl };
+
 /** Effect HTTP for `workerd`. */
 export const Http = {
   serve,

@@ -191,6 +191,12 @@ export interface WorkersHandlerOptions<Env = unknown> {
   /** Origin resolver producing a `Response` (optionally paired with a per-response `CachePolicy`). */
   readonly resolve: (ctx: WorkersHandlerContext<Env>) => Promise<WorkersResolveResult> | WorkersResolveResult;
   /**
+   * Optional error handler invoked when `resolve` throws (e.g. map R2/upstream errors to `503`).
+   * The returned response is always forced to `Cache-Control: no-store`.
+   * Defaults to `500 Origin handler failed`.
+   */
+  readonly onError?: (error: unknown, ctx: WorkersHandlerContext<Env>) => Promise<Response> | Response;
+  /**
    * Optional cacheability predicate run on `200` non-bypassed responses.
    * Return `false` (sync or async, e.g. after inspecting `response.clone().json()` for a JSON-RPC
    * error) to force `Cache-Control: no-store`.
@@ -370,6 +376,19 @@ export const formatCacheControl = (policy: WorkersCachePolicy): string => {
   return parts.length === 1 ? "no-store" : parts.join(", ");
 };
 
+/** Opinionated `Cache-Control` header presets for Workers & Tiered Cache responses. */
+export const CacheControl = {
+  /** `"public, max-age=31536000, immutable"` — for content-addressed / finalized data. */
+  immutable: "public, max-age=31536000, immutable",
+  /** `"no-store"` — never cache (errors, mutations, auth-scoped responses). */
+  noStore: "no-store",
+  /** Format a `public, max-age=<seconds>` header (numbers are seconds; strings use Effect `Duration`). */
+  public: (
+    maxAge: number | Duration.Input,
+    options?: Omit<WorkersCachePolicy, "maxAge" | "noStore">,
+  ): string => formatCacheControl({ ...options, maxAge }),
+} as const;
+
 const responseDisallowsCaching = (headers: Headers): boolean => {
   const cc = headers.get("cache-control");
   if (!cc) return false;
@@ -480,7 +499,21 @@ const makeHandler = <Env = unknown>(
     let resolved: WorkersResolveResult;
     try {
       resolved = await options.resolve(ctx);
-    } catch {
+    } catch (error) {
+      if (options.onError !== undefined) {
+        try {
+          const errRes = await options.onError(error, ctx);
+          const errHeaders = new Headers(errRes.headers);
+          errHeaders.set("cache-control", "no-store");
+          return new Response(errRes.body, {
+            status: errRes.status,
+            statusText: errRes.statusText,
+            headers: errHeaders,
+          });
+        } catch {
+          return noStoreText(500, "Origin handler failed");
+        }
+      }
       return noStoreText(500, "Origin handler failed");
     }
 
