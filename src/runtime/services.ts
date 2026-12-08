@@ -323,6 +323,25 @@ export class ServerTiming extends Context.Service<ServerTiming, ServerTimingServ
     return parts.length === 0 ? undefined : parts.join(", ");
   };
 
+  /** Append `entries` onto a `Headers` instance's `server-timing` header (preserving any existing upstream value). */
+  static readonly append = (headers: Headers, entries: ReadonlyArray<ServerTimingEntry>): Headers => {
+    if (entries.length === 0) return headers;
+    const merged = ServerTiming.merge(headers.get("server-timing"), ServerTiming.format(entries));
+    if (merged !== undefined) headers.set("server-timing", merged);
+    return headers;
+  };
+
+  /** Clone `response` headers with `entries` appended to `server-timing` (no-op when `entries` is empty). */
+  static readonly withResponse = (response: Response, entries: ReadonlyArray<ServerTimingEntry>): Response => {
+    if (entries.length === 0) return response;
+    const headers = ServerTiming.append(new Headers(response.headers), entries);
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  };
+
   /** Record a metric. Does nothing when no collector is installed. */
   static readonly record = (name: string, dur?: number, desc?: string): Effect.Effect<void> =>
     Effect.map(Effect.serviceOption(ServerTiming), (st) => {

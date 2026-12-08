@@ -89,6 +89,11 @@ describe("ServerTiming.format & ServerTiming.merge", () => {
     expect(ServerTiming.merge("upstream;dur=4", undefined, formatted)).toBe(
       'upstream;dur=4, r2-block;dur=12.35;desc="b=4", l1;desc="hit"',
     );
+
+    const base = new Response("ok", { headers: { "server-timing": "up;dur=1" } });
+    const timed = ServerTiming.withResponse(base, [{ name: "verify", desc: "engine" }]);
+    expect(timed.headers.get("server-timing")).toBe('up;dur=1, verify;desc="engine"');
+    expect(ServerTiming.withResponse(base, [])).toBe(base);
   });
 });
 
