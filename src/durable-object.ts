@@ -51,9 +51,23 @@ export interface SqlStorageLike {
   exec(query: string, ...bindings: Array<unknown>): SqlCursorLike;
 }
 
-/** Minimal `DurableObjectStorage` shape. */
+/** Minimal `DurableObjectStorage` shape (SQLite + optional KV methods). */
 export interface DurableObjectStorageLike {
   readonly sql: SqlStorageLike;
+  get?<T = unknown>(key: string): Promise<T | undefined>;
+  get?<T = unknown>(keys: ReadonlyArray<string>): Promise<Map<string, T>>;
+  put?<T>(key: string, value: T): Promise<void>;
+  put?<T>(entries: Record<string, T>): Promise<void>;
+  delete?(key: string): Promise<boolean>;
+  delete?(keys: ReadonlyArray<string>): Promise<number>;
+  list?<T = unknown>(options?: {
+    readonly start?: string;
+    readonly startAfter?: string;
+    readonly end?: string;
+    readonly prefix?: string;
+    readonly reverse?: boolean;
+    readonly limit?: number;
+  }): Promise<Map<string, T>>;
   getAlarm(): Promise<number | null>;
   setAlarm(scheduledTime: number | Date): Promise<void>;
   deleteAlarm(): Promise<void>;
@@ -205,6 +219,7 @@ const reservedNames = new Set([
   "webSocketMessage",
   "webSocketClose",
   "webSocketError",
+  "runRpc",
   "ctx",
   "env",
   "then",
@@ -642,7 +657,7 @@ export interface DurableObjectOptions<I = never, IE = never, O = never, OE = nev
 }
 
 /** Instance of a `DurableObject.make` class. */
-export type DurableObjectInstance<P> = RpcInstanceMethods<P> & {
+export type DurableObjectInstance<P, I = never, O = never> = RpcInstanceMethods<P> & {
   readonly ctx: any;
   readonly env: any;
   fetch(request: Request): Promise<Response>;
@@ -650,11 +665,17 @@ export type DurableObjectInstance<P> = RpcInstanceMethods<P> & {
   webSocketMessage(ws: WebSocketLike, message: string | ArrayBuffer): Promise<void>;
   webSocketClose(ws: WebSocketLike, code: number, reason: string, wasClean: boolean): Promise<void>;
   webSocketError(ws: WebSocketLike, error: unknown): Promise<void>;
+  /**
+   * Execute an Effect as a fresh `"rpc"` invocation on top of the isolate and object scopes,
+   * returning its value directly (or throwing the squashed cause). Useful when subclassing
+   * `DurableObject.make(...)` to preserve existing plain multi-arg Cloudflare DO RPC contracts.
+   */
+  runRpc<A, E>(effect: Effect.Effect<A, E, I | O | DurableObjectServices>): Promise<A>;
 };
 
 /** Constructor returned by `DurableObject.make` (export it under the binding's `class_name`). */
-export interface DurableObjectClass<P, A, E> {
-  new (ctx: any, env: any): DurableObjectInstance<P>;
+export interface DurableObjectClass<P, A, E, I = never, O = never> {
+  new (ctx: any, env: any): DurableObjectInstance<P, I, O>;
   /** The RPC declaration, for `DurableObject.stub(namespace, Class.rpc, name)`. */
   readonly rpc: RpcSchemas<P, A, E>;
   /** The built isolate. */
@@ -692,25 +713,25 @@ export function make<I, IE, O, OE, P = {}, A = {}, E = {}>(
     readonly isolate: Layer.Layer<I, IE, never>;
     readonly object: Layer.Layer<O, OE, NoInfer<I> | ObjectScopeServices>;
   },
-): DurableObjectClass<P, A, E>;
+): DurableObjectClass<P, A, E, I, O>;
 export function make<I, IE, P = {}, A = {}, E = {}>(
   options: DurableObjectBaseOptions<I, never, P, A, E> & {
     readonly isolate: Layer.Layer<I, IE, never>;
     readonly object?: undefined;
   },
-): DurableObjectClass<P, A, E>;
+): DurableObjectClass<P, A, E, I, never>;
 export function make<O, OE, P = {}, A = {}, E = {}>(
   options: DurableObjectBaseOptions<never, O, P, A, E> & {
     readonly isolate?: undefined;
     readonly object: Layer.Layer<O, OE, ObjectScopeServices>;
   },
-): DurableObjectClass<P, A, E>;
+): DurableObjectClass<P, A, E, never, O>;
 export function make<P = {}, A = {}, E = {}>(
   options: DurableObjectBaseOptions<never, never, P, A, E> & {
     readonly isolate?: undefined;
     readonly object?: undefined;
   },
-): DurableObjectClass<P, A, E>;
+): DurableObjectClass<P, A, E, never, never>;
 export function make<
   I = never,
   IE = never,
@@ -719,7 +740,7 @@ export function make<
   P = {},
   A = {},
   E = {},
->(options: DurableObjectOptions<I, IE, O, OE, P, A, E>): DurableObjectClass<P, A, E> {
+>(options: DurableObjectOptions<I, IE, O, OE, P, A, E>): DurableObjectClass<P, A, E, I, O> {
   const name = options.name ?? "durable-object";
   const envSpec = options.env === undefined ? undefined : envSpecOf(options.env);
   const runtime = buildIsolate(options.isolate, { ...options, name, envSpec });
@@ -870,6 +891,12 @@ export function make<
       const exit = await run(this, "websocket", onError(ws, error));
       if (Exit.isFailure(exit)) logUnhandled(exit.cause, "webSocketError");
     }
+
+    async runRpc<RA, RE>(effect: Effect.Effect<RA, RE, I | O | DurableObjectServices>): Promise<RA> {
+      const exit = await run(this, "rpc", effect);
+      if (Exit.isSuccess(exit)) return exit.value;
+      throw Cause.squash(exit.cause);
+    }
   }
 
   for (const [method, spec] of Object.entries(rpc)) {
@@ -889,7 +916,7 @@ export function make<
     });
   }
 
-  return DurableObjectImpl as unknown as DurableObjectClass<P, A, E>;
+  return DurableObjectImpl as unknown as DurableObjectClass<P, A, E, I, O>;
 }
 
 /** Structural `DurableObjectNamespace` supporting `idFromName` + `get`. */

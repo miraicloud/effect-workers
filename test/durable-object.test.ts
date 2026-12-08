@@ -644,4 +644,59 @@ describe("Alarms", () => {
     expect(ticks).toEqual([1_000, 1_500]);
     expect(fake.alarm).toBeNull();
   });
+
+  test("subclassed DurableObject.make exposes runRpc with object scope, KV storage, and invocation services", async () => {
+    class Counter extends Context.Service<Counter, { readonly add: (n: number) => Effect.Effect<number> }>()("test/SubCounter") {}
+    const kv = new Map<string, unknown>([["count", 10]]);
+    const fake = makeState();
+    const state: DurableObjectStateLike = {
+      ...fake.state,
+      storage: {
+        ...fake.state.storage,
+        get: (async (key: string) => kv.get(key)) as NonNullable<DurableObjectStateLike["storage"]["get"]>,
+        put: (async (key: string, value: unknown) => {
+          kv.set(key, value);
+        }) as NonNullable<DurableObjectStateLike["storage"]["put"]>,
+        delete: (async (key: string) => kv.delete(key)) as NonNullable<DurableObjectStateLike["storage"]["delete"]>,
+      },
+    };
+
+    const objectLayer = Layer.effect(
+      Counter,
+      Effect.gen(function* () {
+        const doState = yield* DurableObjectState;
+        let value = (yield* Effect.promise(() => doState.storage.get!<number>("count"))) ?? 0;
+        return {
+          add: (n: number) =>
+            Effect.gen(function* () {
+              value += n;
+              yield* Effect.promise(() => doState.storage.put!("count", value));
+              return value;
+            }),
+        };
+      }),
+    );
+
+    class PlainRpcCounter extends DurableObject.make({
+      name: "PlainRpcCounter",
+      object: objectLayer,
+    }) {
+      add(a: number, b: number): Promise<number> {
+        return this.runRpc(
+          Effect.gen(function* () {
+            const c = yield* Counter;
+            return yield* c.add(a + b);
+          }),
+        );
+      }
+      fail(): Promise<never> {
+        return this.runRpc(Effect.fail(new Error("boom")));
+      }
+    }
+
+    const instance = new PlainRpcCounter(state, {});
+    expect(await instance.add(2, 3)).toBe(15);
+    expect(kv.get("count")).toBe(15);
+    await expect(instance.fail()).rejects.toThrow("boom");
+  });
 });
