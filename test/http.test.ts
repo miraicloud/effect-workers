@@ -263,6 +263,43 @@ describe("Http.serve", () => {
     expect(res.status).toBe(201);
     expect(await res.text()).toBe("raw");
   });
+
+  test("Http.lazy defers router compilation until first call and caches it across invocations", async () => {
+    let compiled = 0;
+    const Routes = HttpRouter.addAll(
+      Effect.sync(() => {
+        compiled++;
+        return [
+          HttpRouter.route("GET", "/item/:id", Effect.gen(function* () {
+            const { id } = yield* HttpRouter.schemaPathParams(Schema.Struct({ id: Schema.String }));
+            const { GREETING } = yield* Env;
+            return HttpServerResponse.text(`${GREETING}:${id}`);
+          })),
+        ] as const;
+      }),
+    );
+    const router = Http.lazy(Routes);
+    const app = Worker.make({
+      env: Env,
+      fetch: (req) => {
+        if (new URL(req.url).pathname === "/healthz") return Effect.succeed(Http.text("ok"));
+        return router(req);
+      },
+    });
+
+    expect(compiled).toBe(0);
+    const health = await app.fetch(new Request("https://w.test/healthz"), env, makeCtx());
+    expect(health.status).toBe(200);
+    expect(compiled).toBe(0);
+
+    const first = await app.fetch(new Request("https://w.test/item/1"), env, makeCtx());
+    expect(await first.text()).toBe("hello:1");
+    expect(compiled).toBe(1);
+
+    const second = await app.fetch(new Request("https://w.test/item/2"), { ...env, GREETING: "hi" }, makeCtx());
+    expect(await second.text()).toBe("hi:2");
+    expect(compiled).toBe(1);
+  });
 });
 
 describe("D1Session.middleware", () => {

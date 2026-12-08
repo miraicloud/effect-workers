@@ -344,6 +344,40 @@ export const serve = <E, R, P = never>(
 });
 
 /**
+ * Compile an `HttpRouter` app lazily on first request (synchronously via `runSyncDraining`,
+ * cached once per isolate) and return a callable `FetchFunction`.
+ *
+ * Ideal when a Worker bundles a large `HttpApi`/`HttpRouter` alongside fast-path endpoints
+ * (`/healthz`, `OPTIONS`, `/openapi.json`) or a Durable Object whose wakes should not pay router
+ * compilation cost, or when composing a router inside a custom `fetch` Effect wrapper.
+ */
+export const lazy = <E, R, P = never>(
+  routes: Layer.Layer<never, E, R>,
+  options: ServeOptions<P> = {},
+): FetchFunction<ServeRequirements<R, P>> => {
+  let compiled: FetchFunction<any> | undefined;
+  return (request: Request) =>
+    Effect.withFiber((fiber) => {
+      if (compiled === undefined) {
+        const scope = Scope.makeUnsafe();
+        const run = runSyncDraining(
+          Effect.provideService(HttpRouter.toHttpEffect(routes as Layer.Layer<never, E, any>), Scope.Scope, scope),
+          fiber.context as Context.Context<any>,
+        );
+        if (run.exit === undefined) {
+          run.fiber.interruptUnsafe();
+          return Effect.die(
+            new IsolateLayerAsyncError({ layer: "Http.lazy", operation: run.suspendedIn ?? "router compilation" }),
+          );
+        }
+        if (Exit.isFailure(run.exit)) return Effect.failCause(run.exit.cause);
+        compiled = makeFetch(run.exit.value as Effect.Effect<HttpServerResponse.HttpServerResponse, unknown, any>, options);
+      }
+      return compiled(request);
+    });
+};
+
+/**
  * Lightweight tier: a single Effect producing an `HttpServerResponse` (or a Web `Response`) for
  * every request, with the same scope, streaming and error semantics as `Http.serve`.
  */
@@ -668,6 +702,7 @@ export { CacheControl };
 /** Effect HTTP for `workerd`. */
 export const Http = {
   serve,
+  lazy,
   handler,
   stream,
   r2Response,
