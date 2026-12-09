@@ -2,6 +2,16 @@
 
 All notable changes to `@miraicloud/effect-workers` are documented in this file.
 
+## 1.1.0
+
+- **`./durable-object`**:
+  - Added `transactionSync<T>(closure: () => T): T` to `DurableObjectStorageLike` for atomic SQLite Durable Object transactions (#7).
+  - Added `HibernationContext<A>` (`attachment`, `setAttachment`, `serialize`, `deserialize`, `state: HibernationState`, `getWebSockets`) as the 3rd callback argument to `Hibernation.handlers` (`onMessage`, `onClose`, `onError`, `onInvalid`), eliminating circular `TS7022` self-reference errors on attachment helpers and providing non-optional `getWebSockets` typing (#8).
+  - Added `Hibernation.getWebSockets(tag?)` and `handlers.getWebSockets(tag?)` Effect helpers for non-optional WebSocket fan-out across RPC, `fetch`, and alarm handlers (#8).
+- **`./testing`**:
+  - Implemented `TestDurableObjectStorage.transactionSync<T>(closure)` backed by `bun:sqlite` and `node:sqlite` `BEGIN IMMEDIATE` / `SAVEPOINT` transactions with full rollback on thrown errors, nested savepoint support, and `TypeError` + rollback on async/Promise-returning closures (#7).
+  - Exported `TestWebSocket` (plus `DurableObjectTest.webSocket`) and added `harness.connectWebSocket({ tags?, attachment?, ws? })` and `harness.sendWebSocketMessage(ws, data)` on `DurableObjectTest` with automatic TypeScript 5.9 `Uint8Array` / `ArrayBufferView` → `ArrayBuffer` slicing, `autoResponse` handling, and active `getWebSockets()` cleanup on close (#9).
+
 ## 1.0.0
 
 First stable release of `@miraicloud/effect-workers` (MIT licensed, npm OIDC Trusted Publishing with provenance).
