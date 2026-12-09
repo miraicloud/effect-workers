@@ -33,7 +33,7 @@ Cloudflare's `workerd` runtime violates core assumptions that Node/Bun Effect se
 | `@miraicloud/effect-workers/queue` | `Queue.consumer`, `Queue.batchConsumer`, `Queue.sendBatch`, `Queue.retryDelaySeconds` |
 | `@miraicloud/effect-workers/durable-object` | `DurableObject.make`, `DurableObject.stub` & `DurableObject.namedStub` (`jurisdiction` + `locationHint`), `DurableObjectState`, `Hibernation`, `Alarms` |
 | `@miraicloud/effect-workers/entrypoint` | `Entrypoint.make`, `Entrypoint.props`, `Entrypoint.cached`, `EntrypointProps`, `Rpc.define`/`method`/`implement`/`stub`, `Workflow.make`, `Step` |
-| `@miraicloud/effect-workers/testing` | `WorkerTest.make` (`TestClock`, `drainWaitUntil`, in-memory `ctx.exports.Cached` + `ctx.cache` purge/invalidate simulator), `DurableObjectTest.make` (in-memory SQLite + KV + `TestClock` alarms + WebSockets), `TestExecutionContext` |
+| `@miraicloud/effect-workers/testing` | `WorkerTest.make` (`TestClock`, `drainWaitUntil`, in-memory `ctx.exports.Cached` + `ctx.cache` purge/invalidate simulator), `DurableObjectTest.make` (in-memory SQLite + `transactionSync` + KV + `TestClock` alarms + `connectWebSocket` / `sendWebSocketMessage`), `TestWebSocket`, `TestExecutionContext` |
 
 ---
 
@@ -257,7 +257,7 @@ const app = Worker.make({
   - Supports Schema-typed `rpc` methods returning `RpcExit` envelopes, `fetch`, WebSocket `hibernation`, SQLite-multiplexed `alarms` or a raw single-handler `alarm`, plus `this.runRpc(effect)`, `this.runFetch(request, effect)`, and `this.runAlarm(effect)` when subclassing `DurableObject.make(...)`.
 - **`DurableObject.stub(targetOrNamespace, rpc, name?, { locationHint?, jurisdiction? })`**: typed `RpcExit` caller returning `Effect<A, E | RpcDefect>`.
 - **`DurableObject.namedStub(namespace, name, { locationHint?, jurisdiction? })`**: resolves `namespace.jurisdiction?(...).get(idFromName(name), { locationHint })` with optional Cloudflare hard `jurisdiction` (`"eu"`, `"fedramp"`) and `locationHint`.
-- **`Hibernation`**: `Hibernation.handlers` (Schema-validated frames, `autoResponse`, `accept`), `Hibernation.attachment`, `Hibernation.serializeAttachment`, and `Hibernation.deserializeAttachment`.
+- **`Hibernation`**: `Hibernation.handlers` (Schema-validated frames, `autoResponse`, `accept`, `getWebSockets`, and a 3rd `HibernationContext<A>` callback arg `{ attachment, setAttachment, serialize, deserialize, state: HibernationState, getWebSockets }` that avoids circular TS7022 self-references and provides non-optional `getWebSockets`), `Hibernation.attachment`, `Hibernation.serializeAttachment`, `Hibernation.deserializeAttachment`, and `Hibernation.getWebSockets(tag?)`.
 - **`Alarms`**: SQLite-backed named alarm multiplexer (`Alarms.handlers`, `Alarms.schedule`, `Alarms.cancel`, `Alarms.list`) over the Durable Object's single `storage.setAlarm`, with per-alarm retries and backoff.
 
 ### Entrypoints & Workflows (`@miraicloud/effect-workers/entrypoint`)
@@ -297,7 +297,7 @@ test("caches products and round-trips 404 with a single origin load", async () =
 
 `WorkerTest.make` drives every invocation (`fetch`, `queue`, `scheduled`, `email`, `tail`) on a shared `TestClock`, collects `ctx.waitUntil` promises (`drainWaitUntil()`), simulates `ctx.exports.Cached` (honoring `Cloudflare-CDN-Cache-Control`, `s-maxage`, `stale-while-revalidate`, `no-store`, `cf-cache-status`, `age`, and props-keyed isolation), and wires `ctx.cache` (`purge({ tags, pathPrefixes, purgeEverything })` + `invalidate(...)` with `ETag`/`304` `REVALIDATED` support) directly against the in-memory cache store.
 
-`DurableObjectTest.make(MyDO, { env?, bindings?, sql?, id?, storage?, now? })` drives `DurableObject.make` classes (and subclasses) in both Bun (`bun:sqlite`) and Node 22.5+/24 (`node:sqlite`) with real in-memory SQLite (`SqlStorage` + `SqlStorageCursor`), full in-memory KV storage (`get`/`put`/`delete`/`list`/`deleteAll`), serialized `blockConcurrencyWhile`, `drainWaitUntil()`, `TestClock`-driven alarms (`triggerAlarm()`, `adjust()`), and WebSocket Hibernation (`acceptWebSocket`/`getWebSockets`/`setWebSocketAutoResponse`).
+`DurableObjectTest.make(MyDO, { env?, bindings?, sql?, id?, storage?, now? })` drives `DurableObject.make` classes (and subclasses) in both Bun (`bun:sqlite`) and Node 22.5+/24 (`node:sqlite`) with real in-memory SQLite (`SqlStorage` + `SqlStorageCursor` + `storage.transactionSync` with `BEGIN IMMEDIATE` / `SAVEPOINT` rollback), full in-memory KV storage (`get`/`put`/`delete`/`list`/`deleteAll`), serialized `blockConcurrencyWhile`, `drainWaitUntil()`, `TestClock`-driven alarms (`triggerAlarm()`, `adjust()`), and WebSocket Hibernation (`TestWebSocket`, `connectWebSocket({ tags?, attachment? })`, `sendWebSocketMessage`, `acceptWebSocket`/`getWebSockets`/`setWebSocketAutoResponse`).
 
 ### 2. Real `workerd` Integration Tests (`@cloudflare/vitest-pool-workers`)
 

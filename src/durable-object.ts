@@ -54,6 +54,8 @@ export interface SqlStorageLike {
 /** Minimal `DurableObjectStorage` shape (SQLite + optional KV methods). */
 export interface DurableObjectStorageLike {
   readonly sql: SqlStorageLike;
+  /** Execute `closure` synchronously inside an atomic SQLite transaction (rolls back on throw). */
+  transactionSync<T>(closure: () => T): T;
   get?<T = unknown>(key: string): Promise<T | undefined>;
   get?<T = unknown>(keys: ReadonlyArray<string>): Promise<Map<string, T>>;
   put?<T>(key: string, value: T): Promise<void>;
@@ -309,6 +311,32 @@ export interface WebSocketCloseEvent {
   readonly wasClean: boolean;
 }
 
+/** Narrowed `DurableObjectStateLike` with non-optional WebSocket Hibernation methods. */
+export interface HibernationState extends DurableObjectStateLike {
+  acceptWebSocket(ws: WebSocketLike, tags?: Array<string>): void;
+  getWebSockets(tag?: string): Array<WebSocketLike>;
+}
+
+/**
+ * Context passed as the 3rd argument to `Hibernation.handlers` callbacks (`onMessage`,
+ * `onClose`, `onError`, `onInvalid`). Avoids circular TS7022 self-references when accessing
+ * schema-typed attachments and provides non-optional `getWebSockets` / `state`.
+ */
+export interface HibernationContext<A> {
+  /** Read and decode the current socket's attachment (`Option.none()` when absent). */
+  readonly attachment: Effect.Effect<Option.Option<A>, Schema.SchemaError>;
+  /** Encode `value` with the attachment schema and store it on the current socket. */
+  readonly setAttachment: (value: A) => Effect.Effect<void, Schema.SchemaError>;
+  /** Encode `value` with the attachment schema and store it on `ws`. */
+  readonly serialize: (ws: WebSocketLike, value: A) => Effect.Effect<void, Schema.SchemaError>;
+  /** Read and decode `target`'s attachment (defaults to the current socket when omitted). */
+  readonly deserialize: (target?: WebSocketLike) => Effect.Effect<Option.Option<A>, Schema.SchemaError>;
+  /** Narrowed `DurableObjectStateLike` with non-optional `acceptWebSocket` and `getWebSockets`. */
+  readonly state: HibernationState;
+  /** Return all accepted WebSockets (optionally filtered by `tag`). */
+  readonly getWebSockets: (tag?: string) => Array<WebSocketLike>;
+}
+
 /** Schema-validated socket attachment (`ws.serializeAttachment`, max 2 KiB encoded). */
 export interface WebSocketAttachment<A> {
   /** Encode `value` with the attachment schema and store it on the socket. */
@@ -328,6 +356,46 @@ const attachment = <A>(schema: Schema.Codec<A, any> | undefined): WebSocketAttac
     }),
 });
 
+/** Return all accepted WebSockets (optionally filtered by `tag`), defaulting to `[]` if unavailable. */
+const getWebSockets = (tag?: string): Effect.Effect<Array<WebSocketLike>, never, DurableObjectState> =>
+  Effect.map(Effect.service(DurableObjectState), (state) => state.getWebSockets?.(tag) ?? []);
+
+const toHibernationState = (state: DurableObjectStateLike): HibernationState => {
+  if (typeof state.acceptWebSocket === "function" && typeof state.getWebSockets === "function") {
+    return state as HibernationState;
+  }
+  return new Proxy(state, {
+    get(target, prop) {
+      if (prop === "getWebSockets" && typeof target.getWebSockets !== "function") {
+        return () => [];
+      }
+      if (prop === "acceptWebSocket" && typeof target.acceptWebSocket !== "function") {
+        return () => {
+          throw new TypeError("Hibernation: ctx.acceptWebSocket is not available");
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) as HibernationState;
+};
+
+const makeHibernationContext = <A>(
+  hibernation: HibernationHandlers<unknown, A, any>,
+  state: DurableObjectStateLike,
+  ws: WebSocketLike,
+): HibernationContext<A> => {
+  const hState = toHibernationState(state);
+  return {
+    attachment: hibernation.deserialize(ws),
+    setAttachment: (value: A) => hibernation.serialize(ws, value),
+    serialize: hibernation.serialize,
+    deserialize: (target?: WebSocketLike) => hibernation.deserialize(target ?? ws),
+    state: hState,
+    getWebSockets: (tag?: string) => hState.getWebSockets(tag),
+  };
+};
+
 /**
  * Options of `Hibernation.handlers`. Each callback has its own requirements parameter so their
  * services are unioned rather than unified.
@@ -341,15 +409,29 @@ export interface HibernationOptions<M, A, RM, RC = never, RE = never, RI = never
   /** Schema for the per-socket attachment (`serializeAttachment`, max 2 KiB encoded). */
   readonly attachment?: Schema.Codec<A, any> | undefined;
   /** Handle one decoded frame. */
-  readonly onMessage: (ws: WebSocketLike, message: M) => Effect.Effect<void, unknown, RM>;
+  readonly onMessage: (
+    ws: WebSocketLike,
+    message: NoInfer<M>,
+    ctx: HibernationContext<NoInfer<A>>,
+  ) => Effect.Effect<void, unknown, RM>;
   /** Socket closed. */
-  readonly onClose?: ((ws: WebSocketLike, event: WebSocketCloseEvent) => Effect.Effect<void, unknown, RC>) | undefined;
+  readonly onClose?: (
+    (ws: WebSocketLike, event: WebSocketCloseEvent, ctx: HibernationContext<NoInfer<A>>) => Effect.Effect<void, unknown, RC>
+  ) | undefined;
   /** Socket errored. */
-  readonly onError?: ((ws: WebSocketLike, error: unknown) => Effect.Effect<void, unknown, RE>) | undefined;
+  readonly onError?: (
+    (ws: WebSocketLike, error: unknown, ctx: HibernationContext<NoInfer<A>>) => Effect.Effect<void, unknown, RE>
+  ) | undefined;
   /**
    * A frame failed to decode. Default: close the socket with `1007` (invalid frame payload data).
    */
-  readonly onInvalid?: ((ws: WebSocketLike, error: HibernationMessageError) => Effect.Effect<void, unknown, RI>) | undefined;
+  readonly onInvalid?: (
+    (
+      ws: WebSocketLike,
+      error: HibernationMessageError,
+      ctx: HibernationContext<NoInfer<A>>,
+    ) => Effect.Effect<void, unknown, RI>
+  ) | undefined;
   /**
    * Request/response pair answered by the runtime without waking the object
    * (`ctx.setWebSocketAutoResponse`), e.g. `{ request: "ping", response: "pong" }`.
@@ -369,6 +451,8 @@ export interface HibernationHandlers<M, A, R> extends WebSocketAttachment<A> {
     ws: WebSocketLike,
     options?: { readonly tags?: ReadonlyArray<string> | undefined; readonly attachment?: A | undefined },
   ) => Effect.Effect<void, Schema.SchemaError, DurableObjectState>;
+  /** Return all accepted WebSockets (optionally filtered by `tag`). */
+  readonly getWebSockets: (tag?: string) => Effect.Effect<Array<WebSocketLike>, never, DurableObjectState>;
 }
 
 const handlers = <M, A = unknown, RM = never, RC = never, RE = never, RI = never>(
@@ -399,6 +483,7 @@ const handlers = <M, A = unknown, RM = never, RC = never, RE = never, RI = never
     serializeAttachment: serialize,
     deserializeAttachment: deserialize,
     accept,
+    getWebSockets,
   };
 };
 
@@ -421,12 +506,14 @@ const deserializeAttachment = <A>(
  * - `handlers(options)`: `webSocketMessage/Close/Error` for `DurableObject.make({ hibernation })`.
  * - `attachment(schema)`: standalone attachment codec (usable inside the handlers themselves).
  * - `serializeAttachment` / `deserializeAttachment`: one-shot Schema-validated attachment helpers.
+ * - `getWebSockets(tag?)`: Effect returning accepted WebSockets without optional chaining.
  */
 export const Hibernation = {
   handlers,
   attachment,
   serializeAttachment,
   deserializeAttachment,
+  getWebSockets,
 } as const;
 
 // -----------------------------------------------------------------------------
@@ -919,15 +1006,16 @@ export function make<
     async webSocketMessage(ws: WebSocketLike, message: string | ArrayBuffer): Promise<void> {
       if (hibernation === undefined) return;
       const { options: h } = hibernation;
+      const hCtx = makeHibernationContext(hibernation, this.ctx as DurableObjectStateLike, ws);
       const effect = Schema.decodeUnknownEffect(h.message)(message).pipe(
         Effect.matchEffect({
           onFailure: (error) => {
             const invalid = new HibernationMessageError({ message: error.message });
             return h.onInvalid !== undefined
-              ? h.onInvalid(ws, invalid)
+              ? h.onInvalid(ws, invalid, hCtx)
               : Effect.sync(() => ws.close(1007, "Invalid message"));
           },
-          onSuccess: (decoded) => h.onMessage(ws, decoded),
+          onSuccess: (decoded) => h.onMessage(ws, decoded, hCtx),
         }),
       );
       const exit = await run(this, "websocket", effect);
@@ -935,16 +1023,20 @@ export function make<
     }
 
     async webSocketClose(ws: WebSocketLike, code: number, reason: string, wasClean: boolean): Promise<void> {
-      const onClose = hibernation?.options.onClose;
+      if (hibernation === undefined) return;
+      const onClose = hibernation.options.onClose;
       if (onClose === undefined) return;
-      const exit = await run(this, "websocket", onClose(ws, { code, reason, wasClean }));
+      const hCtx = makeHibernationContext(hibernation, this.ctx as DurableObjectStateLike, ws);
+      const exit = await run(this, "websocket", onClose(ws, { code, reason, wasClean }, hCtx));
       if (Exit.isFailure(exit)) logUnhandled(exit.cause, "webSocketClose");
     }
 
     async webSocketError(ws: WebSocketLike, error: unknown): Promise<void> {
-      const onError = hibernation?.options.onError;
+      if (hibernation === undefined) return;
+      const onError = hibernation.options.onError;
       if (onError === undefined) return;
-      const exit = await run(this, "websocket", onError(ws, error));
+      const hCtx = makeHibernationContext(hibernation, this.ctx as DurableObjectStateLike, ws);
+      const exit = await run(this, "websocket", onError(ws, error, hCtx));
       if (Exit.isFailure(exit)) logUnhandled(exit.cause, "webSocketError");
     }
 

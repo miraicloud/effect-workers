@@ -11,6 +11,7 @@ import {
   DurableObjectState,
   type DurableObjectStateLike,
   Hibernation,
+  type HibernationState,
   HibernationMessageError,
   ObjectScopeTimeout,
   type ScheduledAlarm,
@@ -87,6 +88,7 @@ const makeState = () => {
     id: { toString: () => "object-1", name: "object-1" },
     storage: {
       sql,
+      transactionSync: <T>(closure: () => T): T => closure(),
       getAlarm: async () => alarm,
       setAlarm: async (time: number | Date) => {
         alarm = typeof time === "number" ? time : time.getTime();
@@ -507,6 +509,141 @@ describe("Hibernation", () => {
     other.ws.serializeAttachment({ user: 1 });
     const exit = await Effect.runPromiseExit(chat.deserialize(other.ws));
     expect(Exit.isFailure(exit)).toBe(true);
+  });
+
+  test("Issue #8: 3rd HibernationContext arg avoids TS7022 and provides non-optional getWebSockets / HibernationState", async () => {
+    const events: Array<string> = [];
+
+    // No separate Hibernation.attachment(...) needed, no explicit parameter annotations:
+    const relay = Hibernation.handlers({
+      message: ChatMessage,
+      attachment: Member,
+      onMessage: (ws, msg, ctx) =>
+        Effect.gen(function* () {
+          const me: Option.Option<{ readonly user: string; readonly joinedAt: number }> = yield* ctx.attachment;
+          const user = Option.match(me, { onNone: () => "anon", onSome: (m) => m.user });
+          yield* ctx.setAttachment({ user, joinedAt: 100 });
+          // Verify updated attachment is observed on subsequent deserialize()
+          const updated = yield* ctx.deserialize();
+          const hState: HibernationState = ctx.state;
+          const peers = ctx.getWebSockets("room");
+          expect(hState.getWebSockets("room")).toEqual(peers);
+          for (const peer of peers) {
+            const peerMeta = yield* ctx.deserialize(peer);
+            const peerName = Option.match(peerMeta, { onNone: () => "anon", onSome: (m) => m.user });
+            peer.send(`${user}->${peerName}@${Option.getOrUndefined(updated)?.joinedAt}:${msg.text}`);
+          }
+          // @ts-expect-error setAttachment enforces the inferred attachment schema type
+          void (() => ctx.setAttachment({ user: 123, joinedAt: 0 }));
+          // @ts-expect-error serialize enforces the inferred attachment schema type
+          void (() => ctx.serialize(ws, { user: "x" }));
+        }),
+      onClose: (_ws, event, { attachment, getWebSockets }) =>
+        Effect.gen(function* () {
+          const me = yield* attachment;
+          const user = Option.match(me, { onNone: () => "anon", onSome: (m) => m.user });
+          events.push(`close:${user}:${event.code}:remaining=${getWebSockets("room").length}`);
+        }),
+      onError: (_ws, err, { attachment }) =>
+        Effect.gen(function* () {
+          const me = yield* attachment;
+          const user = Option.match(me, { onNone: () => "anon", onSome: (m) => m.user });
+          events.push(`error:${user}:${String(err)}`);
+        }),
+      onInvalid: (_ws, err, { attachment }) =>
+        Effect.gen(function* () {
+          const me = yield* attachment;
+          const user = Option.match(me, { onNone: () => "anon", onSome: (m) => m.user });
+          events.push(`invalid:${user}:${err._tag}`);
+        }),
+    });
+
+    const RelayDO = DurableObject.make({
+      hibernation: relay,
+      rpc: {
+        broadcast: {
+          payload: Schema.String,
+          success: Schema.Number,
+          handler: (text) =>
+            Effect.gen(function* () {
+              const sockets = yield* Hibernation.getWebSockets("room");
+              const same = yield* relay.getWebSockets("room");
+              expect(same).toEqual(sockets);
+              for (const s of sockets) s.send(`rpc:${text}`);
+              return sockets.length;
+            }),
+        },
+      },
+    });
+
+    const fake = makeState();
+    const roomSockets: Array<WebSocketLike> = [];
+    const stateWithWs: DurableObjectStateLike & { readonly [ExtraContext]: Context.Context<never> } = {
+      ...fake.state,
+      acceptWebSocket: (ws, tags) => {
+        fake.state.acceptWebSocket?.(ws, tags);
+        if (tags?.includes("room")) roomSockets.push(ws);
+      },
+      getWebSockets: (tag) => (tag === undefined || tag === "room" ? [...roomSockets] : []),
+    };
+
+    const instance = new RelayDO(stateWithWs, {});
+    const alice = makeSocket();
+    const bob = makeSocket();
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* relay.accept(alice.ws, { tags: ["room"], attachment: { user: "alice", joinedAt: 1 } });
+        yield* relay.accept(bob.ws, { tags: ["room"], attachment: { user: "bob", joinedAt: 2 } });
+      }).pipe(Effect.provideService(DurableObjectState, stateWithWs)),
+    );
+
+    await instance.webSocketMessage(alice.ws, JSON.stringify({ type: "chat", text: "hello" }));
+    expect(alice.sent).toEqual(["alice->alice@100:hello"]);
+    expect(bob.sent).toEqual(["alice->bob@100:hello"]);
+
+    // RPC can call Hibernation.getWebSockets without optional chaining
+    const client = DurableObject.stub(instance, RelayDO.rpc);
+    expect(await Effect.runPromise(client.broadcast("ping"))).toBe(2);
+    expect(bob.sent).toEqual(["alice->bob@100:hello", "rpc:ping"]);
+
+    // onInvalid, onError, onClose all receive typed HibernationContext
+    await instance.webSocketMessage(alice.ws, "bad-json");
+    await instance.webSocketError(alice.ws, "boom");
+    await instance.webSocketClose(alice.ws, 1000, "bye", true);
+    expect(events).toEqual([
+      "invalid:alice:@miraicloud/effect-workers/HibernationMessageError",
+      "error:alice:boom",
+      "close:alice:1000:remaining=2",
+    ]);
+
+    // Partial state without getWebSockets safely returns [] in ctx.getWebSockets()
+    const partialInstance = new RelayDO(fake.state, {});
+    const lone = makeSocket();
+    await partialInstance.webSocketMessage(lone.ws, JSON.stringify({ type: "chat", text: "solo" }));
+    expect(lone.sent).toEqual([]);
+  });
+
+  test("Issue #8: inline Hibernation.handlers inside DurableObject.make infers message and attachment cleanly", async () => {
+    const InlineDO = DurableObject.make({
+      hibernation: Hibernation.handlers({
+        message: Schema.String,
+        attachment: Schema.Struct({ nick: Schema.String }),
+        onMessage: (ws, msg, { attachment, setAttachment }) =>
+          Effect.gen(function* () {
+            const current = yield* attachment;
+            const nick = Option.match(current, { onNone: () => "guest", onSome: (a) => a.nick });
+            yield* setAttachment({ nick: `${nick}!` });
+            ws.send(`${nick}:${msg}`);
+          }),
+      }),
+    });
+
+    const instance = new InlineDO(makeState().state, {});
+    const s = makeSocket();
+    s.ws.serializeAttachment({ nick: "neo" });
+    await instance.webSocketMessage(s.ws, "wake up");
+    await instance.webSocketMessage(s.ws, "again");
+    expect(s.sent).toEqual(["neo:wake up", "neo!:again"]);
   });
 });
 

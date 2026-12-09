@@ -463,9 +463,107 @@ export interface TestSqlStorage extends SqlStorageLike {
   close(): void;
 }
 
+/** Close details recorded by `TestWebSocket.close`. */
+export interface TestWebSocketClose {
+  readonly code: number | undefined;
+  readonly reason: string | undefined;
+}
+
+/** Options for `new TestWebSocket(...)`. */
+export interface TestWebSocketOptions {
+  /** Optional initial attachment stored via `serializeAttachment`. */
+  readonly attachment?: unknown;
+}
+
+/** Frame payload accepted by `TestWebSocket` and `DurableObjectTest` WebSocket helpers. */
+export type TestWebSocketFrame = string | ArrayBuffer | ArrayBufferView;
+
+/** Lightweight in-memory `WebSocketLike` for unit-testing Hibernation Durable Objects. */
+export class TestWebSocket implements WebSocketLike {
+  readonly #sent: Array<TestWebSocketFrame> = [];
+  #closed: TestWebSocketClose | undefined = undefined;
+  #attachment: unknown = undefined;
+
+  constructor(options?: TestWebSocketOptions) {
+    if (options?.attachment !== undefined) {
+      this.serializeAttachment(options.attachment);
+    }
+  }
+
+  /** Every frame sent by the Durable Object on this socket (`ws.send(...)`). */
+  get sent(): ReadonlyArray<TestWebSocketFrame> {
+    return this.#sent;
+  }
+
+  /** Close details if `ws.close(...)` was called, otherwise `undefined`. */
+  get closed(): TestWebSocketClose | undefined {
+    return this.#closed;
+  }
+
+  /** Standard WebSocket readyState (`1` OPEN, `3` CLOSED). */
+  get readyState(): number {
+    return this.#closed === undefined ? 1 : 3;
+  }
+
+  send(message: TestWebSocketFrame): void {
+    this.#sent.push(message);
+  }
+
+  close(code?: number, reason?: string): void {
+    if (this.#closed === undefined) {
+      this.#closed = { code, reason };
+    }
+  }
+
+  serializeAttachment(value: unknown): void {
+    this.#attachment = cloneValue(value);
+  }
+
+  deserializeAttachment(): unknown {
+    return this.#attachment === undefined ? null : cloneValue(this.#attachment);
+  }
+
+  /** Clear recorded `sent` frames between test assertions. */
+  clearSent(): void {
+    this.#sent.length = 0;
+  }
+}
+
+/** Options for `DurableObjectTest.connectWebSocket`. */
+export interface ConnectWebSocketOptions {
+  /** Optional hibernation tags passed to `state.acceptWebSocket(ws, tags)`. */
+  readonly tags?: ReadonlyArray<string> | undefined;
+  /** Optional initial attachment stored via `ws.serializeAttachment(attachment)`. */
+  readonly attachment?: unknown;
+  /** Existing `TestWebSocket` instance to connect instead of creating a new one. */
+  readonly ws?: TestWebSocket | undefined;
+}
+
+/** Handle returned by `DurableObjectTest.connectWebSocket`. */
+export interface TestWebSocketConnection {
+  /** Underlying `TestWebSocket` accepted by the Durable Object state. */
+  readonly ws: TestWebSocket;
+  /** Every frame sent by the Durable Object to this socket (`ws.sent`). */
+  readonly sent: ReadonlyArray<TestWebSocketFrame>;
+  /** Close details once closed, otherwise `undefined` (`ws.closed`). */
+  readonly closed: TestWebSocketClose | undefined;
+  /** Deliver a text or binary frame (`Uint8Array` / `ArrayBufferView` sliced to `ArrayBuffer` automatically). */
+  readonly send: (data: TestWebSocketFrame) => Promise<void>;
+  /** JSON-stringify `value` and deliver it as a text frame. */
+  readonly sendJson: (value: unknown) => Promise<void>;
+  /** Close the socket and invoke `instance.webSocketClose(ws, code, reason, wasClean)`. */
+  readonly close: (code?: number, reason?: string, wasClean?: boolean) => Promise<void>;
+  /** Invoke `instance.webSocketError(ws, error)`. */
+  readonly error: (error: unknown) => Promise<void>;
+  /** Clear recorded `sent` frames on `ws`. */
+  readonly clearSent: () => void;
+}
+
 /** In-memory `DurableObjectStorage` (SQLite + KV + Alarms). */
 export interface TestDurableObjectStorage extends DurableObjectStorageLike {
   readonly sql: TestSqlStorage;
+  /** Execute `closure` synchronously inside an atomic SQLite transaction (rolls back on throw). */
+  transactionSync<T>(closure: () => T): T;
   get<T = unknown>(key: string): Promise<T | undefined>;
   get<T = unknown>(keys: ReadonlyArray<string>): Promise<Map<string, T>>;
   put<T>(key: string, value: T): Promise<void>;
@@ -542,6 +640,17 @@ export interface DurableObjectTest<T extends object = any> {
   readonly clock: TestClock.TestClock;
   /** Send an HTTP `Request` to `instance.fetch(request)`. */
   readonly fetch: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+  /**
+   * Create and accept a `TestWebSocket` with optional `tags` and `attachment`, returning a handle
+   * to drive `webSocketMessage` (`send` / `sendJson`), `webSocketClose` (`close`), and
+   * `webSocketError` (`error`) while inspecting recorded `sent` frames and `closed` state.
+   */
+  readonly connectWebSocket: (options?: ConnectWebSocketOptions) => TestWebSocketConnection;
+  /**
+   * Deliver a WebSocket frame to `instance.webSocketMessage(ws, payload)` (automatically slicing
+   * `Uint8Array` / `ArrayBufferView` into an `ArrayBuffer` and honoring `autoResponse`).
+   */
+  readonly sendWebSocketMessage: (ws: WebSocketLike, data: TestWebSocketFrame) => Promise<void>;
   /**
    * Fire the scheduled storage alarm if one is armed. Returns `true` if `instance.alarm()` ran,
    * `false` if no alarm was scheduled (or not due when `onlyIfDue: true`). By default, advances
@@ -660,13 +769,77 @@ const getBuiltin = (specifier: string): Record<string, unknown> | undefined => {
   return undefined;
 };
 
+const SqliteTransactionSync = Symbol("@miraicloud/effect-workers/SqliteTransactionSync");
+
+type SqliteBackend = TestSqlStorage & {
+  readonly [SqliteTransactionSync]?: <T>(closure: () => T) => T;
+};
+
+const isThenable = (value: unknown): boolean =>
+  value instanceof Promise ||
+  ((typeof value === "object" || typeof value === "function") &&
+    value !== null &&
+    typeof (value as { readonly then?: unknown }).then === "function");
+
+const makeTransactionRunner = (execRaw: (sql: string) => void): (<T>(closure: () => T) => T) => {
+  let depth = 0;
+  let seq = 0;
+  return <T>(closure: () => T): T => {
+    const isOuter = depth === 0;
+    const savepoint = isOuter ? undefined : `_ew_sp_${++seq}`;
+    if (isOuter) {
+      execRaw("BEGIN IMMEDIATE");
+    } else {
+      execRaw(`SAVEPOINT ${savepoint}`);
+    }
+    depth++;
+    try {
+      const result = closure();
+      if (isThenable(result)) {
+        Promise.resolve(result).catch(() => undefined);
+        throw new TypeError(
+          "DurableObjectStorage.transactionSync: closure must be synchronous and cannot return a Promise",
+        );
+      }
+      if (isOuter) {
+        execRaw("COMMIT");
+      } else {
+        execRaw(`RELEASE SAVEPOINT ${savepoint}`);
+      }
+      return result;
+    } catch (error) {
+      try {
+        if (isOuter) {
+          execRaw("ROLLBACK");
+        } else {
+          execRaw(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+          execRaw(`RELEASE SAVEPOINT ${savepoint}`);
+        }
+      } catch {
+        // SQLite may have already rolled back on fatal error.
+      }
+      throw error;
+    } finally {
+      depth--;
+    }
+  };
+};
+
+const toArrayBuffer = (data: ArrayBuffer | ArrayBufferView): ArrayBuffer => {
+  if (data instanceof ArrayBuffer) return data;
+  const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  const copy = new ArrayBuffer(bytes.byteLength);
+  new Uint8Array(copy).set(bytes);
+  return copy;
+};
+
 /** Create an in-memory SQLite `TestSqlStorage` using `bun:sqlite` (Bun) or `node:sqlite` (Node >=22.5). */
 const createSqliteStorage = (): TestSqlStorage => {
   const bunSqlite = getBuiltin("bun:sqlite") as { readonly Database?: new (path: string) => BunSqliteDatabase } | undefined;
   if (typeof bunSqlite?.Database === "function") {
     const db = new bunSqlite.Database(":memory:");
     let closed = false;
-    return {
+    const backend: SqliteBackend = {
       exec(query: string, ...bindings: Array<unknown>): TestSqlCursor {
         const params = bindings.map(normalizeBinding);
         if (params.length === 0 && hasMultipleStatements(query)) {
@@ -688,7 +861,9 @@ const createSqliteStorage = (): TestSqlStorage => {
           db.close();
         }
       },
+      [SqliteTransactionSync]: makeTransactionRunner((s) => db.exec(s)),
     };
+    return backend;
   }
 
   const nodeSqlite = getBuiltin("node:sqlite") as
@@ -697,7 +872,7 @@ const createSqliteStorage = (): TestSqlStorage => {
   if (typeof nodeSqlite?.DatabaseSync === "function") {
     const db = new nodeSqlite.DatabaseSync(":memory:");
     let closed = false;
-    return {
+    const backend: SqliteBackend = {
       exec(query: string, ...bindings: Array<unknown>): TestSqlCursor {
         const params = bindings.map(normalizeBinding);
         if (params.length === 0 && hasMultipleStatements(query)) {
@@ -719,7 +894,9 @@ const createSqliteStorage = (): TestSqlStorage => {
           db.close();
         }
       },
+      [SqliteTransactionSync]: makeTransactionRunner((s) => db.exec(s)),
     };
+    return backend;
   }
 
   throw new Error(
@@ -727,22 +904,33 @@ const createSqliteStorage = (): TestSqlStorage => {
   );
 };
 
-const wrapCustomSql = (custom: SqlStorageLike): TestSqlStorage => ({
-  exec(query: string, ...bindings: Array<unknown>): TestSqlCursor {
-    const cursor = custom.exec(query, ...bindings);
-    const rows = cursor.toArray();
-    const cols = rows[0] !== undefined ? Object.keys(rows[0]) : [];
-    return makeCursor(rows, cols, rows.length, 0);
-  },
-  close(): void {},
-});
+const wrapCustomSql = (custom: SqlStorageLike): TestSqlStorage => {
+  const tx = (custom as SqliteBackend)[SqliteTransactionSync];
+  const backend: SqliteBackend = {
+    exec(query: string, ...bindings: Array<unknown>): TestSqlCursor {
+      const cursor = custom.exec(query, ...bindings);
+      const rows = cursor.toArray();
+      const cols = rows[0] !== undefined ? Object.keys(rows[0]) : [];
+      return makeCursor(rows, cols, rows.length, 0);
+    },
+    close(): void {},
+    ...(tx !== undefined ? { [SqliteTransactionSync]: tx } : {}),
+  };
+  return backend;
+};
 
-const disabledSql = (): TestSqlStorage => ({
-  exec(): TestSqlCursor {
-    throw new Error("DurableObjectTest: SQLite storage is disabled (sql: false)");
-  },
-  close(): void {},
-});
+const disabledSql = (): TestSqlStorage => {
+  const backend: SqliteBackend = {
+    exec(): TestSqlCursor {
+      throw new Error("DurableObjectTest: SQLite storage is disabled (sql: false)");
+    },
+    close(): void {},
+    [SqliteTransactionSync](): never {
+      throw new Error("DurableObjectTest: SQLite storage is disabled (sql: false)");
+    },
+  };
+  return backend;
+};
 
 const cloneValue = <T>(value: T): T =>
   typeof structuredClone === "function" ? structuredClone(value) : value;
@@ -781,6 +969,18 @@ const makeDurableObject = <T extends object>(
 
   const storage: TestDurableObjectStorage = {
     sql,
+    transactionSync: <R>(closure: () => R): R => {
+      const runner = (sql as SqliteBackend)[SqliteTransactionSync];
+      if (runner !== undefined) return runner(closure);
+      const result = closure();
+      if (isThenable(result)) {
+        Promise.resolve(result).catch(() => undefined);
+        throw new TypeError(
+          "DurableObjectStorage.transactionSync: closure must be synchronous and cannot return a Promise",
+        );
+      }
+      return result;
+    },
     get: (async (keyOrKeys: string | ReadonlyArray<string>) => {
       if (Array.isArray(keyOrKeys)) {
         const out = new Map<string, unknown>();
@@ -894,8 +1094,9 @@ const makeDurableObject = <T extends object>(
       sockets.push({ ws, tags: tags ? [...tags] : [] });
     },
     getWebSockets(tag?: string): Array<WebSocketLike> {
-      if (tag === undefined) return sockets.map((s) => s.ws);
-      return sockets.filter((s) => s.tags.includes(tag)).map((s) => s.ws);
+      const active = sockets.filter((s) => !(s.ws instanceof TestWebSocket && s.ws.closed !== undefined));
+      if (tag === undefined) return active.map((s) => s.ws);
+      return active.filter((s) => s.tags.includes(tag)).map((s) => s.ws);
     },
     getTags(ws: WebSocketLike): Array<string> {
       const entry = sockets.find((s) => s.ws === ws);
@@ -911,6 +1112,68 @@ const makeDurableObject = <T extends object>(
   } as TestDurableObjectState;
 
   const instance = new DOClass(state, env);
+
+  const sendWebSocketMessage = async (ws: WebSocketLike, data: TestWebSocketFrame): Promise<void> => {
+    await ready;
+    if (
+      typeof data === "string" &&
+      autoResponse !== null &&
+      typeof autoResponse === "object" &&
+      typeof (autoResponse as { readonly request?: unknown }).request === "string" &&
+      typeof (autoResponse as { readonly response?: unknown }).response === "string" &&
+      data === (autoResponse as { readonly request: string }).request
+    ) {
+      ws.send((autoResponse as { readonly response: string }).response);
+      return;
+    }
+    const fn = (instance as { webSocketMessage?: (ws: WebSocketLike, msg: string | ArrayBuffer) => Promise<void> })
+      .webSocketMessage;
+    if (typeof fn !== "function") {
+      throw new Error("DurableObjectTest: instance has no webSocketMessage() method");
+    }
+    const payload: string | ArrayBuffer = typeof data === "string" ? data : toArrayBuffer(data);
+    await fn.call(instance, ws, payload);
+  };
+
+  const connectWebSocket = (connectOptions?: ConnectWebSocketOptions): TestWebSocketConnection => {
+    const ws = connectOptions?.ws ?? new TestWebSocket();
+    if (connectOptions?.attachment !== undefined) {
+      ws.serializeAttachment(connectOptions.attachment);
+    }
+    state.acceptWebSocket(ws, connectOptions?.tags !== undefined ? [...connectOptions.tags] : undefined);
+    return {
+      ws,
+      get sent() {
+        return ws.sent;
+      },
+      get closed() {
+        return ws.closed;
+      },
+      send: (data: TestWebSocketFrame) => sendWebSocketMessage(ws, data),
+      sendJson: (value: unknown) => sendWebSocketMessage(ws, JSON.stringify(value)),
+      close: async (code = 1000, reason = "", wasClean = true): Promise<void> => {
+        await ready;
+        ws.close(code, reason);
+        const fn = (instance as {
+          webSocketClose?: (ws: WebSocketLike, code: number, reason: string, wasClean: boolean) => Promise<void>;
+        }).webSocketClose;
+        if (typeof fn !== "function") {
+          throw new Error("DurableObjectTest: instance has no webSocketClose() method");
+        }
+        await fn.call(instance, ws, code, reason, wasClean);
+      },
+      error: async (err: unknown): Promise<void> => {
+        await ready;
+        const fn = (instance as { webSocketError?: (ws: WebSocketLike, error: unknown) => Promise<void> })
+          .webSocketError;
+        if (typeof fn !== "function") {
+          throw new Error("DurableObjectTest: instance has no webSocketError() method");
+        }
+        await fn.call(instance, ws, err);
+      },
+      clearSent: () => ws.clearSent(),
+    };
+  };
 
   return {
     instance,
@@ -930,6 +1193,8 @@ const makeDurableObject = <T extends object>(
       }
       return fn.call(instance, request);
     },
+    connectWebSocket,
+    sendWebSocketMessage,
     triggerAlarm: async (triggerOptions?: TriggerAlarmOptions): Promise<boolean> => {
       await ready;
       if (scheduledAlarm === null) return false;
@@ -961,4 +1226,5 @@ const makeDurableObject = <T extends object>(
 export const DurableObjectTest = {
   make: makeDurableObject,
   sqlite: createSqliteStorage,
+  webSocket: (options?: TestWebSocketOptions) => new TestWebSocket(options),
 } as const;
