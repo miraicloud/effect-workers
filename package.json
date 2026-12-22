@@ -79,8 +79,8 @@
   "scripts": {
     "build": "rm -rf dist && tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
-    "test": "bun test test/",
-    "check": "tsc --noEmit && bun test test/ && bun run build"
+    "test": "bun test ./test/",
+    "check": "tsc --noEmit && bun test ./test/ && bun run build"
   },
   "peerDependencies": {
     "effect": ">=4.1.5 <5"
