@@ -2,7 +2,7 @@
 
 All notable changes to `@miraicloud/effect-workers` are documented in this file.
 
-## Unreleased
+## 1.1.1
 
 - **`./durable-object`**, **`./entrypoint`**:
   - Fixed `DurableObject.stub` and `Rpc.stub` failing with `The RPC receiver does not implement the method "call"` on real RPC stubs in workerd (#10).
