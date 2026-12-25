@@ -197,7 +197,8 @@ export function stub(binding: unknown, specOrClass: unknown): RpcClient<RpcSpec>
           try: () => {
             const fn = (binding as Record<string, unknown> | null | undefined)?.[name];
             if (typeof fn !== "function") throw new TypeError(`RPC method "${name}" not found on binding`);
-            return Promise.resolve((fn as (arg: unknown) => unknown).call(binding, encoded));
+            // Not `fn.call(...)`: on a workerd RPC stub that is a remote method named "call" (#10).
+            return Promise.resolve(Reflect.apply(fn, binding, [encoded]));
           },
           catch: (cause) => new RpcDefect({ message: messageOf(cause) }),
         });

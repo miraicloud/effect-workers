@@ -287,9 +287,10 @@ export function stub(
             try: () => {
               const fn = remote[method];
               if (typeof fn !== "function") throw new TypeError(`Durable Object has no RPC method "${method}"`);
+              // Not `fn.call(...)`: on a workerd RPC stub that is a remote method named "call" (#10).
               return (schemas.payload === undefined && payload === undefined
-                ? fn.call(remote)
-                : fn.call(remote, encoded)) as PromiseLike<unknown>;
+                ? Reflect.apply(fn, remote, [])
+                : Reflect.apply(fn, remote, [encoded])) as PromiseLike<unknown>;
             },
             catch: (error) => new RpcDefect({ message: messageOf(error) }),
           })
