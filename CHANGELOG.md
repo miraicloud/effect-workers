@@ -2,6 +2,14 @@
 
 All notable changes to `@miraicloud/effect-workers` are documented in this file.
 
+## 1.2.0
+
+- **`./rate-limit`** (new): Cloudflare's rate limiting binding (`ratelimits`) as Effects.
+  - `RateLimit.check(limiter, { key, delta?, onFailure? })` answers whether a caller is within the limit. A limiter that fails is logged and allows the call, unless `onFailure: "deny"`.
+  - `RateLimit.enforce(limiter, { key, periodSeconds?, ... })` fails with a typed `RateLimited` (`retryAfterSeconds`). Neither the error nor the log carries the key.
+- **`./testing`**:
+  - Added `TestRateLimiter`, an exact in-memory limiter with the platform's counting rules and no clock (`nextPeriod()`).
+
 ## 1.1.1
 
 - **`./durable-object`**, **`./entrypoint`**:

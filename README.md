@@ -31,6 +31,7 @@ Cloudflare's `workerd` runtime violates core assumptions that Node/Bun Effect se
 | `@miraicloud/effect-workers/http` | `Http.serve`, `Http.lazy`, `Http.handler`, `Http.stream`, `Http.onBodyEnd`, `Http.r2Response`, `D1Session`, `BodyScope`, `CacheControl`, `ServiceBinding` / `Http.forward`, dynamic allowlist CORS (`corsForRequest`/`preflightForRequest`/`withCorsForRequest`), Web Crypto HMAC-SHA256 auth (`signHmacPayload`/`verifyHmacPayload`), JSON/error, constant-time secret auth, and WebSocket upgrade helpers |
 | `@miraicloud/effect-workers/cache` | `Cache.resource`, `MemoryCache` (byte-budgeted SIEVE L1 + `isolate` + `*Sync` + `budget` + `SizeOf`), `WorkersCache` (native Tiered Workers Cache L2 + `makeHandler` with `tags`/`cdnCacheControl`/`vary` + `layerTest`), `TieredCache`, `Codec` |
 | `@miraicloud/effect-workers/queue` | `Queue.consumer`, `Queue.batchConsumer`, `Queue.sendBatch`, `Queue.retryDelaySeconds` |
+| `@miraicloud/effect-workers/rate-limit` | `RateLimit.check`, `RateLimit.enforce`, `RateLimited` over Cloudflare's rate limiting binding |
 | `@miraicloud/effect-workers/durable-object` | `DurableObject.make`, `DurableObject.stub` & `DurableObject.namedStub` (`jurisdiction` + `locationHint`), `DurableObjectState`, `Hibernation`, `Alarms` |
 | `@miraicloud/effect-workers/entrypoint` | `Entrypoint.make`, `Entrypoint.props`, `Entrypoint.cached`, `EntrypointProps`, `Rpc.define`/`method`/`implement`/`stub`, `Workflow.make`, `Step` |
 | `@miraicloud/effect-workers/testing` | `WorkerTest.make` (`TestClock`, `drainWaitUntil`, in-memory `ctx.exports.Cached` + `ctx.cache` purge/invalidate simulator), `DurableObjectTest.make` (in-memory SQLite + `transactionSync` + KV + `TestClock` alarms + `connectWebSocket` / `sendWebSocketMessage`), `TestWebSocket`, `TestExecutionContext` |
@@ -248,6 +249,17 @@ const app = Worker.make({
 
 - **`Queue.consumer`** / **`Queue.batchConsumer`**: Schema body decoding (decode failures route directly to `onPoison`), bounded `concurrency`, `Schedule`-driven `retry: { when, delay }` → `message.retry({ delaySeconds })` (clamped to Cloudflare's 12 h `MAX_RETRY_DELAY_SECONDS`), `onPoison: "ack-and-log" | { deadLetter }`, and first-call-wins settlement.
 - **`Queue.sendBatch(queue, bodies, { schema?, contentType?, delaySeconds? })`**: encodes and chunks batches automatically to stay within Cloudflare's `≤ 100` messages, `≤ 256 KB` per call, and `≤ 128 KB` per message limits.
+
+### Rate limiting (`@miraicloud/effect-workers/rate-limit`)
+
+- **`RateLimit.check(limiter, { key, delta?, onFailure? })`**: whether the caller named by `key` is within the binding's limit. A limiter that fails is logged and allows the call (`onFailure: "deny"` refuses it).
+- **`RateLimit.enforce(limiter, { key, delta?, periodSeconds?, onFailure? })`**: goes on within the limit, else fails with `RateLimited` (`retryAfterSeconds`).
+
+```ts
+yield* RateLimit.enforce(env.ORDER_LIMITER, { key: `order:${userId}`, periodSeconds: 60 });
+```
+
+Key on a stable id rather than an IP address, which many people can share. The platform's counts are approximate and kept apart in each Cloudflare location: use a Durable Object for a strict limit, and a WAF rate limiting rule to stop requests before they invoke the Worker.
 
 ### Durable Objects (`@miraicloud/effect-workers/durable-object`)
 

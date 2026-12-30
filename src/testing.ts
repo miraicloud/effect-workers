@@ -16,6 +16,7 @@
 
 import { Clock, Context, type Duration, Effect, Scope } from "effect";
 import { TestClock } from "effect/testing";
+import type { RateLimiterLike } from "./rate-limit.ts";
 import type {
   DurableObjectStateLike,
   DurableObjectStorageLike,
@@ -1228,3 +1229,47 @@ export const DurableObjectTest = {
   sqlite: createSqliteStorage,
   webSocket: (options?: TestWebSocketOptions) => new TestWebSocket(options),
 } as const;
+
+// -----------------------------------------------------------------------------
+// Rate limiting
+// -----------------------------------------------------------------------------
+
+/** Options for `new TestRateLimiter(...)`. */
+export interface TestRateLimiterOptions {
+  /** The binding's `simple.limit`: how much one key may use in a period. */
+  readonly limit: number;
+}
+
+/**
+ * In-memory `RateLimiterLike` that counts exactly. As the platform does, it decides on the count before
+ * the call, and a refused call adds nothing. No clock: `nextPeriod()` starts every count again.
+ */
+export class TestRateLimiter implements RateLimiterLike {
+  readonly #limit: number;
+  readonly #counts = new Map<string, number>();
+  readonly #keys: Array<string> = [];
+
+  constructor(options: TestRateLimiterOptions) {
+    this.#limit = options.limit;
+  }
+
+  /** The key of every call, in order. */
+  get keys(): ReadonlyArray<string> {
+    return this.#keys;
+  }
+
+  async limit(options: { readonly key: string; readonly delta?: number }): Promise<{ readonly success: boolean }> {
+    const delta = options.delta ?? 1;
+    if (!Number.isInteger(delta) || delta < 1) throw new TypeError("delta must be a positive integer");
+    this.#keys.push(options.key);
+    const used = this.#counts.get(options.key) ?? 0;
+    if (used >= this.#limit) return { success: false };
+    this.#counts.set(options.key, used + delta);
+    return { success: true };
+  }
+
+  /** Start the next period: every key has its whole allowance again. */
+  nextPeriod(): void {
+    this.#counts.clear();
+  }
+}
